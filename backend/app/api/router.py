@@ -1,0 +1,17 @@
+"""Root API router and placeholder routes."""
+
+from fastapi import APIRouter
+
+from .endpoints import jobs_router, libraries_router, media_router
+
+router = APIRouter(tags=["core"])
+
+router.include_router(libraries_router)
+router.include_router(media_router)
+router.include_router(jobs_router)
+
+
+@router.get("/health", summary="Service health probe")
+def health_check() -> dict[str, str]:
+    """Simple health endpoint for uptime monitoring."""
+    return {"status": "ok"}

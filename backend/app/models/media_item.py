@@ -1,0 +1,50 @@
+"""Media item model definitions."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import Enum
+from typing import Optional
+
+import sqlalchemy as sa
+from sqlmodel import Field, SQLModel
+
+
+class MediaKind(str, Enum):
+    IMAGE = "image"
+    GIF = "gif"
+    VIDEO = "video"
+    AUDIO = "audio"
+
+
+class MediaPreference(str, Enum):
+    NEUTRAL = "neutral"
+    LIKED = "liked"
+    DISLIKED = "disliked"
+
+
+class MediaItem(SQLModel, table=True):
+    """Represents a single media asset stored in a library."""
+
+    __tablename__ = "media_items"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    library_id: int = Field(foreign_key="libraries.id", nullable=False, index=True)
+    path: str = Field(index=True, max_length=2048)
+    filename: str = Field(max_length=512)
+    extension: str = Field(min_length=1, max_length=16)
+    kind: MediaKind = Field(index=True)
+    preference: MediaPreference = Field(default=MediaPreference.NEUTRAL, index=True)
+    size_bytes: Optional[int] = Field(default=None, sa_column=sa.Column(sa.BigInteger()))
+    duration_ms: Optional[int] = Field(default=None, sa_column=sa.Column(sa.BigInteger()))
+    width: Optional[int] = Field(default=None)
+    height: Optional[int] = Field(default=None)
+    codec: Optional[str] = Field(default=None, max_length=128)
+    bitrate: Optional[int] = Field(default=None, sa_column=sa.Column(sa.BigInteger()))
+    fps: Optional[float] = Field(default=None)
+    sha1: Optional[str] = Field(default=None, max_length=40, index=True)
+    phash: Optional[str] = Field(default=None, max_length=64, index=True)
+    captured_at: Optional[datetime] = Field(default=None)
+    modified_at: datetime = Field(default_factory=datetime.utcnow, nullable=False)
+    created_at: datetime = Field(default_factory=datetime.utcnow, nullable=False, index=True)
+    is_missing: bool = Field(default=False, index=True)

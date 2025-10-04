@@ -1,0 +1,42 @@
+[tool.poetry]
+name = "web-media-server-backend"
+version = "0.1.0"
+description = "Backend service for the Web Media Server project"
+authors = ["Your Name <you@example.com>"]
+license = "MIT"
+readme = "../README.md"
+packages = [{ include = "app", from = "" }]
+
+[tool.poetry.dependencies]
+python = "^3.11"
+fastapi = "^0.114.0"
+uvicorn = { extras = ["standard"], version = "^0.30.0" }
+sqlmodel = "^0.0.16"
+pydantic-settings = "^2.2.1"
+pillow = "^10.4.0"
+python-multipart = "^0.0.9"
+watchfiles = "^0.22.0"
+aiosqlite = "^0.20.0"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3.1"
+pytest-asyncio = "^0.23.8"
+httpx = "^0.27.0"
+ruff = "^0.6.0"
+black = "^24.8.0"
+alembic = "^1.13.2"
+
+[tool.ruff]
+line-length = 100
+select = ["E", "F", "I", "B", "UP", "N", "ANN", "ASYNC"]
+ignore = ["ANN101", "ANN102"]
+
+[tool.black]
+line-length = 100
+
+[tool.poetry.scripts]
+alembic = "alembic.config:main"
+
+[build-system]
+requires = ["poetry-core>=1.5.0"]
+build-backend = "poetry.core.masonry.api"
