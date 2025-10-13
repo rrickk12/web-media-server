@@ -23,6 +23,16 @@ class MediaPreference(str, Enum):
     DISLIKED = "disliked"
 
 
+class MediaClassification(str, Enum):
+    """High-level classification applied to media items."""
+
+    UNCLASSIFIED = "unclassified"
+    GENERAL = "general"
+    PERSONAL = "personal"
+    SENSITIVE = "sensitive"
+    ARCHIVE = "archive"
+
+
 class MediaItem(SQLModel, table=True):
     """Represents a single media asset stored in a library."""
 
@@ -35,6 +45,7 @@ class MediaItem(SQLModel, table=True):
     extension: str = Field(min_length=1, max_length=16)
     kind: MediaKind = Field(index=True)
     preference: MediaPreference = Field(default=MediaPreference.NEUTRAL, index=True)
+    classification: MediaClassification = Field(default=MediaClassification.UNCLASSIFIED, index=True)
     size_bytes: Optional[int] = Field(default=None, sa_column=sa.Column(sa.BigInteger()))
     duration_ms: Optional[int] = Field(default=None, sa_column=sa.Column(sa.BigInteger()))
     width: Optional[int] = Field(default=None)
@@ -44,6 +55,16 @@ class MediaItem(SQLModel, table=True):
     fps: Optional[float] = Field(default=None)
     sha1: Optional[str] = Field(default=None, max_length=40, index=True)
     phash: Optional[str] = Field(default=None, max_length=64, index=True)
+    relative_dir: Optional[str] = Field(default=None, max_length=1024, index=True)
+    shuffle_key: int = Field(
+        default=0,
+        sa_column=sa.Column(
+            sa.BigInteger(),
+            nullable=False,
+            server_default="0",
+            index=True,
+        ),
+    )
     captured_at: Optional[datetime] = Field(default=None)
     modified_at: datetime = Field(default_factory=datetime.utcnow, nullable=False)
     created_at: datetime = Field(default_factory=datetime.utcnow, nullable=False, index=True)

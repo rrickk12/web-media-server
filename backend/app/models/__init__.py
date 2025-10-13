@@ -4,7 +4,7 @@ from sqlmodel import SQLModel
 
 from .job import Job, JobStatus
 from .library import Library, LibraryPath
-from .media_item import MediaItem, MediaKind, MediaPreference
+from .media_item import MediaClassification, MediaItem, MediaKind, MediaPreference
 from .tag import MediaTag, Tag
 
 __all__ = [
@@ -12,6 +12,7 @@ __all__ = [
     "JobStatus",
     "Library",
     "LibraryPath",
+    "MediaClassification",
     "MediaItem",
     "MediaKind",
     "MediaPreference",

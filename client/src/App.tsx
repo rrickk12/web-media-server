@@ -1,19 +1,21 @@
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+ï»¿import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
-  Library,
-  LibraryCreatePayload,
-  LibraryPath,
+  type Library,
+  type LibraryCreatePayload,
+  type LibraryPath,
   triggerScan,
   fetchLibraries,
   createLibrary,
   updateLibrary,
   deleteLibrary,
   getJob,
-  Job,
-  ScanRequestBody,
+  resetDatabase,
+  type Job,
+  type ScanRequestBody,
 } from "./lib/api";
+import { GallerySection } from "./components/gallery/GallerySection";
 
 function cn(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(" ");
@@ -213,7 +215,7 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-lg font-semibold text-neutral-100">{library.name}</h3>
-          <p className="text-sm text-neutral-400">Root: {library.root_path ?? "—"}</p>
+          <p className="text-sm text-neutral-400">Root: {library.root_path ?? "â€”"}</p>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -239,10 +241,10 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
 
       <div className="mt-4 space-y-3 text-sm text-neutral-200">
         <div>
-          <span className="font-medium text-neutral-300">Include:</span> {library.include_patterns ?? "—"}
+          <span className="font-medium text-neutral-300">Include:</span> {library.include_patterns ?? "â€”"}
         </div>
         <div>
-          <span className="font-medium text-neutral-300">Exclude:</span> {library.exclude_patterns ?? "—"}
+          <span className="font-medium text-neutral-300">Exclude:</span> {library.exclude_patterns ?? "â€”"}
         </div>
       </div>
 
@@ -388,6 +390,15 @@ function App() {
 
   const [activeJobIds, setActiveJobIds] = useState<number[]>([]);
   const [recentJobs, setRecentJobs] = useState<Job[]>([]);
+  const resetMutation = useMutation({
+    mutationFn: resetDatabase,
+    onSuccess: () => {
+      setActiveJobIds([]);
+      setRecentJobs([]);
+      queryClient.invalidateQueries({ queryKey: ["libraries"] });
+      queryClient.invalidateQueries({ queryKey: ["media"] });
+    },
+  });
 
   const handleJobCreated = (job: Job) => {
     setActiveJobIds((ids) => (ids.includes(job.id) ? ids : [...ids, job.id]));
@@ -397,18 +408,47 @@ function App() {
     setActiveJobIds((ids) => ids.filter((id) => id !== job.id));
     setRecentJobs((jobs) => [job, ...jobs].slice(0, 5));
     queryClient.invalidateQueries({ queryKey: ["libraries"] });
+    queryClient.invalidateQueries({ queryKey: ["media"] });
   };
 
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100">
       <main className="mx-auto flex max-w-5xl flex-col gap-8 px-6 py-10">
-        <header className="space-y-2">
-          <h1 className="text-3xl font-semibold tracking-tight">Web Media Server</h1>
-          <p className="text-neutral-400">
-            Manage media libraries, tweak scan paths, and trigger background scans with progress
-            feedback.
-          </p>
+        <header className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="space-y-2">
+            <h1 className="text-3xl font-semibold tracking-tight">Web Media Server</h1>
+            <p className="text-neutral-400">
+              Manage media libraries, tweak scan paths, and trigger background scans with progress
+              feedback.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (!window.confirm("This will delete all media, libraries, and jobs. Continue?")) {
+                return;
+              }
+              resetMutation.mutate();
+            }}
+            className={cn(
+              "w-full rounded border border-red-700 bg-red-900/50 px-4 py-2 text-sm font-medium text-red-100 transition hover:border-red-500 hover:bg-red-800/60 sm:w-auto",
+              resetMutation.isLoading && "cursor-not-allowed opacity-60",
+            )}
+            disabled={resetMutation.isLoading}
+          >
+            {resetMutation.isLoading ? "Wiping..." : "Wipe Database"}
+          </button>
         </header>
+        {resetMutation.isError && (
+          <p className="text-sm text-red-400">
+            {resetMutation.error instanceof Error
+              ? resetMutation.error.message
+              : "Failed to reset database."}
+          </p>
+        )}
+        {resetMutation.isSuccess && !resetMutation.isLoading && (
+          <p className="text-sm text-emerald-400">Database wiped successfully.</p>
+        )}
 
         <CreateLibraryForm />
 
@@ -427,6 +467,10 @@ function App() {
             ))}
           </div>
         </section>
+
+        <SectionContainer title="Gallery">
+          <GallerySection libraries={libraries} />
+        </SectionContainer>
 
         {activeJobIds.length > 0 && (
           <SectionContainer title="Active Jobs">
@@ -466,3 +510,19 @@ function App() {
 }
 
 export default App;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

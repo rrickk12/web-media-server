@@ -12,9 +12,7 @@ from typing import Awaitable, Callable, Iterable, Sequence
 from sqlalchemy import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.core.config import get_settings
 from app.media.probe import MediaMetadata, probe_media
-from app.media.thumbs import generate_thumbnail
 from app.models import Library, MediaItem, MediaKind, MediaPreference, MediaTag, Tag
 
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff"}
@@ -35,6 +33,7 @@ class DiscoveredFile:
     kind: MediaKind
     size_bytes: int
     modified_at: datetime
+    source_root: Path
 
 
 @dataclass(slots=True)
@@ -78,6 +77,31 @@ def _match_patterns(name: str, patterns: Sequence[str]) -> bool:
     return any(Path(lowered_name).match(pattern.lower()) for pattern in patterns)
 
 
+def _derive_relative_dir(path: Path, root: Path) -> str | None:
+    """Return directory relative to the scan root using POSIX separators."""
+
+    try:
+        relative = path.parent.relative_to(root)
+        relative_str = relative.as_posix()
+        return relative_str if relative_str else "."
+    except ValueError:
+        return path.parent.as_posix()
+
+
+_SHUFFLE_MASK = (1 << 63) - 1
+
+
+def _compute_shuffle_key(seed_value: str) -> int:
+    """Generate a deterministic 63-bit key from an identifying string."""
+
+    digest = hashlib.sha1(seed_value.encode("utf-8", "ignore")).hexdigest()
+    raw = int(digest[:16], 16)
+    masked = raw & _SHUFFLE_MASK
+    if masked == 0:
+        masked = (raw >> 1) & _SHUFFLE_MASK or 1
+    return masked
+
+
 def _collect_paths(
     scan_paths: Sequence[ScanPath],
     include: Sequence[str],
@@ -100,6 +124,13 @@ def _collect_paths(
             iterator = root.glob("*")
 
         for candidate in iterator:
+            try:
+                relative_parts = candidate.relative_to(root).parts
+            except ValueError:
+                relative_parts = candidate.parts
+            if any(part.lower() == "trash" for part in relative_parts):
+                continue
+
             if not candidate.is_file():
                 continue
 
@@ -122,6 +153,7 @@ def _collect_paths(
                     kind=kind,
                     size_bytes=stat.st_size,
                     modified_at=datetime.fromtimestamp(stat.st_mtime),
+                    source_root=root,
                 )
             )
     return files
@@ -192,13 +224,11 @@ async def scan_library(
     tagged_count = 0
 
     tag_records = await _ensure_tags(session, tags or [])
-    settings = get_settings()
-    thumbnail_dir = Path(settings.thumbnail_dir)
-    thumbnail_dir.mkdir(parents=True, exist_ok=True)
-
     for index, file in enumerate(discovered_files, start=1):
         metadata = await probe_media(file.absolute_path, file.kind)
         sha1_hash = await _hash_file(file.absolute_path)
+        relative_dir = _derive_relative_dir(file.absolute_path, file.source_root)
+        shuffle_key = _compute_shuffle_key(sha1_hash or str(file.absolute_path))
 
         media_stmt = select(MediaItem).where(
             MediaItem.library_id == library.id,
@@ -206,6 +236,9 @@ async def scan_library(
         )
         media_result = await session.exec(media_stmt)
         existing = media_result.one_or_none()
+        if existing is not None and not isinstance(existing, MediaItem):
+            # SQLAlchemy may return Row when SQLite reflection differs; extract model
+            existing = existing[0]
 
         if existing is None:
             media = MediaItem(
@@ -218,14 +251,13 @@ async def scan_library(
                 size_bytes=file.size_bytes,
                 modified_at=file.modified_at,
                 sha1=sha1_hash,
+                relative_dir=relative_dir,
+                shuffle_key=shuffle_key,
             )
             await _apply_metadata(media, metadata)
             session.add(media)
             await session.flush()
             created += 1
-
-            if file.kind in (MediaKind.IMAGE, MediaKind.GIF):
-                await generate_thumbnail(file.absolute_path, sha1_hash, thumbnail_dir)
 
             for tag in tag_records:
                 session.add(MediaTag(media_id=media.id, tag_id=tag.id))
@@ -238,11 +270,18 @@ async def scan_library(
             if existing.modified_at != file.modified_at:
                 existing.modified_at = file.modified_at
                 needs_update = True
+            if existing.relative_dir != relative_dir:
+                existing.relative_dir = relative_dir
+                needs_update = True
             if preference != existing.preference:
                 existing.preference = preference
                 needs_update = True
+            if existing.sha1 != sha1_hash:
+                existing.sha1 = sha1_hash
+                needs_update = True
 
             await _apply_metadata(existing, metadata)
+            existing.shuffle_key = shuffle_key
 
             if needs_update:
                 updated += 1
@@ -257,10 +296,6 @@ async def scan_library(
                     if tag.id not in existing_links:
                         session.add(MediaTag(media_id=existing.id, tag_id=tag.id))
                         tagged_count += 1
-
-            if file.kind in (MediaKind.IMAGE, MediaKind.GIF):
-                await generate_thumbnail(file.absolute_path, existing.sha1 or sha1_hash, thumbnail_dir)
-
         await session.commit()
 
         if report_progress:

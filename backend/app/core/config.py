@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     debug: bool = False
     database_url: str = "sqlite+aiosqlite:///./var/media.db"
     media_root: str = "./media"
-    thumbnail_dir: str = "./var/thumbs"
+    cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -28,3 +28,4 @@ def get_settings() -> Settings:
     """Return a cached settings instance."""
 
     return Settings()
+

@@ -2,13 +2,14 @@
 
 from fastapi import APIRouter
 
-from .endpoints import jobs_router, libraries_router, media_router
+from .endpoints import admin_router, jobs_router, libraries_router, media_router
 
 router = APIRouter(tags=["core"])
 
 router.include_router(libraries_router)
 router.include_router(media_router)
 router.include_router(jobs_router)
+router.include_router(admin_router)
 
 
 @router.get("/health", summary="Service health probe")

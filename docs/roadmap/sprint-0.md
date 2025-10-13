@@ -1,4 +1,4 @@
-# Sprint 0 – Foundations
+# Sprint 0 ï¿½ Foundations
 
 Establish tooling, project layout, and shared understanding before building gallery and exhibition features.
 
@@ -41,9 +41,10 @@ pnpm test
 ```
 
 ## Runtime Layout
-- `.var/` holds SQLite database (`media.db`) and generated thumbnails (`thumbs/`).
+- `.var/` holds the SQLite database (`media.db`) and any runtime scratch data.
 - `media/` (ignored) will store raw media libraries during development.
 - `.env` (copy from `.env.example`) configures API prefix, database, and media folders.
+- `WMS_CORS_ORIGINS` (comma-separated) lists allowed browser origins for the API; defaults cover http://localhost:5173 and http://127.0.0.1:5173.
 
 ## Ready for Sprint 1
 1. Implement database engine wiring (SQLModel session helpers, Alembic strategy).
@@ -65,6 +66,11 @@ Track these tasks in `docs/roadmap/` as they progress.
 - Multiple folders per library are managed via `LibraryPath` rows; persist them through `paths` on library create/update or by setting `persist_paths` on scan.
 - Tags are auto-created if they do not exist; liked/disliked workflows can rely on tags + the `preference` field for filters.
 ### Frontend Wiring
-- Vite client fetches `/libraries`, allows editing path lists, and triggers scans (persisting changes through `/libraries/{id}`).
+- Vite client fetches `/libraries`, allows editing path lists, triggers scans (persisting changes through `/libraries/{id}`), and now surfaces a gallery grid of recent media through live previews.
 - Active scan jobs are polled via `/jobs/{id}` to show progress and summary counts.
 - Start the UI with `pnpm dev` and open the dashboard to manage libraries and runs.
+
+### Media Gallery
+- `GET /api/media/` returns `preview_url` and `file_url` for each item so the client can display and play media directly.
+- `GET /api/media/{id}/file` streams the original media asset; the UI uses this for both previews and playback.
+- Manual smoke test: start both dev servers, add a library with a couple of media files, trigger a scan, then confirm the dashboard gallery renders inline previews (videos can play immediately, images load directly).
