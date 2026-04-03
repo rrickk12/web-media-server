@@ -6,26 +6,61 @@ import {
   type FacetCount,
   type Library,
   type MediaClassification,
+  type MediaFacets,
+  type MediaListParams,
   type MediaItem,
   type MediaKind,
+  type MediaPage,
   type MediaPreference,
   type MediaUpdatePayload,
   type TrashDislikedSummary,
+  type ShuffleRerollRequest,
+  type ShuffleRerollResponse,
+  API_BASE_URL,
   fetchMedia,
   fetchMediaFacets,
   trashDislikedMedia,
   updateMedia,
+  rerollShuffleKeys,
 } from "../../lib/api";
 
 const SHUFFLE_ENABLED_KEY = "gallery.shuffle.enabled";
 const SHUFFLE_SEED_KEY = "gallery.shuffle.seed";
 const DEFAULT_PAGE_SIZE = 48;
+const PAGE_SIZE_OPTIONS = [24, 48, 96, 144, 192, 240, 288, 336, 384, 432, 480];
 const MODAL_VOLUME_KEY = "gallery.modal.volume";
 const MODAL_MUTED_KEY = "gallery.modal.muted";
 const MODAL_DELAY_KEY = "gallery.modal.autoadvance.delay";
 const MODAL_AUTO_ADVANCE_KEY = "gallery.modal.autoadvance.enabled";
 const DEFAULT_AUTO_ADVANCE_DELAY_MS = 5000;
 const AUTO_ADVANCE_OPTIONS_MS = [3000, 5000, 10000, 15000, 30000];
+const TRASH_DETAIL_LIMIT = 5;
+const MODAL_NEIGHBOR_PRELOAD_DELAY_MS = 250;
+const NEXT_PAGE_PREFETCH_DELAY_MS = 750;
+const FACETS_STALE_TIME_MS = 5 * 60 * 1000;
+const VIDEO_PREVIEW_RETRY_DELAY_MS = 8000;
+const VIDEO_PREVIEW_MAX_RETRIES = 1;
+
+function formatDurationSeconds(durationMs: number | null | undefined): string | null {
+  if (durationMs == null || durationMs <= 0) return null;
+  const totalSeconds = Math.round(durationMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes <= 0) {
+    return `${seconds}s`;
+  }
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function isGalleryDebugEnabled(): boolean {
+  if (!import.meta.env.DEV || typeof window === "undefined") {
+    return false;
+  }
+  return (
+    window.location.search.includes("galleryDebug=1") ||
+    window.localStorage.getItem("gallery.debug") === "true"
+  );
+}
 
 function resolveApiUrl(path: string | null | undefined, apiBaseUrl: string): string | null {
   if (!path) return null;
@@ -108,7 +143,220 @@ interface EnrichedMedia {
   preference: MediaPreference;
 }
 
-function buildMediaUrls(item: Pick<MediaItem, "preview_url" | "file_url">, apiBaseUrl: string) {
+interface MediaUpdateMutationVariables {
+  mediaId: number;
+  payload: MediaUpdatePayload;
+}
+
+interface MediaUpdateMutationContext {
+  previousFacets: Array<[readonly unknown[], MediaFacets | undefined]>;
+  previousItem: MediaItem | null;
+  previousPages: Array<[readonly unknown[], MediaPage | undefined]>;
+}
+
+function applyMediaUpdate(item: MediaItem, payload: MediaUpdatePayload): MediaItem {
+  const nextPreference = payload.preference ?? item.preference;
+  const nextClassification = payload.classification ?? item.classification;
+  if (
+    nextPreference === item.preference &&
+    nextClassification === item.classification
+  ) {
+    return item;
+  }
+  return {
+    ...item,
+    preference: nextPreference,
+    classification: nextClassification,
+  };
+}
+
+function updateMediaPageItem(
+  page: MediaPage | undefined,
+  mediaId: number,
+  updater: (item: MediaItem) => MediaItem,
+): MediaPage | undefined {
+  if (!page) return page;
+  let changed = false;
+  const items = page.items.map((item) => {
+    if (item.id !== mediaId) {
+      return item;
+    }
+    const nextItem = updater(item);
+    changed = changed || nextItem !== item;
+    return nextItem;
+  });
+  if (!changed) {
+    return page;
+  }
+  return {
+    ...page,
+    items,
+  };
+}
+
+function getGalleryQueryParams(queryKey: readonly unknown[]): MediaListParams | null {
+  if (queryKey[0] !== "media" || queryKey[1] !== "gallery") {
+    return null;
+  }
+  const params = queryKey[2];
+  if (params == null || typeof params !== "object") {
+    return null;
+  }
+  return params as MediaListParams;
+}
+
+function matchesGalleryFilters(item: MediaItem, params: MediaListParams): boolean {
+  if (params.library_id != null && item.library_id !== params.library_id) {
+    return false;
+  }
+  if (params.folders?.length) {
+    const folder = (item.relative_dir ?? ".").toLowerCase();
+    const folders = params.folders.map((value) => value.toLowerCase());
+    if (!folders.includes(folder)) {
+      return false;
+    }
+  }
+  if (params.kinds?.length && !params.kinds.includes(item.kind)) {
+    return false;
+  }
+  if (params.preferences?.length && !params.preferences.includes(item.preference)) {
+    return false;
+  }
+  if (
+    params.classifications?.length &&
+    !params.classifications.includes(item.classification)
+  ) {
+    return false;
+  }
+  if (typeof params.is_missing === "boolean" && item.is_missing !== params.is_missing) {
+    return false;
+  }
+  if (params.search?.trim()) {
+    const term = params.search.trim().toLowerCase();
+    const haystacks = [item.filename, item.path];
+    if (!haystacks.some((value) => value.toLowerCase().includes(term))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function updateMediaPageForQuery(
+  page: MediaPage | undefined,
+  queryKey: readonly unknown[],
+  mediaId: number,
+  updater: (item: MediaItem) => MediaItem,
+): MediaPage | undefined {
+  if (!page) return page;
+
+  const matchIndex = page.items.findIndex((item) => item.id === mediaId);
+  if (matchIndex < 0) {
+    return page;
+  }
+
+  const currentItem = page.items[matchIndex];
+  const nextItem = updater(currentItem);
+  const params = getGalleryQueryParams(queryKey);
+  if (!params || matchesGalleryFilters(nextItem, params)) {
+    return updateMediaPageItem(page, mediaId, () => nextItem);
+  }
+
+  const items = page.items.filter((item) => item.id !== mediaId);
+  const total = Math.max(page.total - 1, 0);
+  const offset = Math.max((page.page - 1) * page.page_size, 0);
+
+  return {
+    ...page,
+    items,
+    total,
+    has_previous: page.page > 1 && total > 0,
+    has_next: offset + items.length < total,
+  };
+}
+
+function findMediaItem(
+  pages: Array<[readonly unknown[], MediaPage | undefined]>,
+  mediaId: number,
+): MediaItem | null {
+  for (const [, page] of pages) {
+    const found = page?.items.find((item) => item.id === mediaId);
+    if (found) {
+      return found;
+    }
+  }
+  return null;
+}
+
+function updateFacetCounts(
+  facets: FacetCount[],
+  previousValue: string,
+  nextValue: string,
+): FacetCount[] {
+  if (previousValue === nextValue) {
+    return facets;
+  }
+
+  const counts = new Map(facets.map((facet) => [facet.value, facet.count]));
+  const previousCount = counts.get(previousValue) ?? 0;
+  if (previousCount <= 1) {
+    counts.delete(previousValue);
+  } else {
+    counts.set(previousValue, previousCount - 1);
+  }
+  counts.set(nextValue, (counts.get(nextValue) ?? 0) + 1);
+
+  return Array.from(counts.entries())
+    .map(([value, count]) => ({ value, count }))
+    .sort((left, right) => right.count - left.count || left.value.localeCompare(right.value));
+}
+
+function queryMatchesFacetLibrary(queryKey: readonly unknown[], libraryId: number): boolean {
+  if (queryKey[0] !== "media" || queryKey[1] !== "facets") {
+    return false;
+  }
+  const scope = queryKey[2];
+  return scope === "all" || scope === libraryId;
+}
+
+function updateMediaFacets(
+  facets: MediaFacets | undefined,
+  previousItem: MediaItem,
+  nextItem: MediaItem,
+): MediaFacets | undefined {
+  if (!facets) return facets;
+
+  const preferences = updateFacetCounts(
+    facets.preferences,
+    previousItem.preference,
+    nextItem.preference,
+  );
+  const classifications = updateFacetCounts(
+    facets.classifications,
+    previousItem.classification,
+    nextItem.classification,
+  );
+
+  if (
+    preferences === facets.preferences &&
+    classifications === facets.classifications
+  ) {
+    return facets;
+  }
+
+  return {
+    ...facets,
+    preferences,
+    classifications,
+  };
+}
+
+function buildMediaUrls(
+  item: Pick<MediaItem, "preview_url" | "file_url" | "is_missing">,
+  apiBaseUrl: string,
+) {
+  if (item.is_missing) {
+    return { previewUrl: null, fileUrl: null };
+  }
   const previewUrl = resolveApiUrl(item.preview_url, apiBaseUrl);
   const fileUrl = resolveApiUrl(item.file_url, apiBaseUrl) ?? previewUrl;
   return { previewUrl, fileUrl };
@@ -123,10 +371,34 @@ interface MediaCardProps {
 function MediaCard({ media, onSelect, onDebug }: MediaCardProps) {
   const { item, previewUrl, fileUrl } = media;
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [videoPreviewRevision, setVideoPreviewRevision] = useState(0);
+  const [videoPreviewRetryCount, setVideoPreviewRetryCount] = useState(0);
+  const retryTimerRef = useRef<number | null>(null);
   const kindLabel = item.kind.toUpperCase();
   const classificationLabel = item.classification.replace(/_/g, " ");
+  const durationLabel = formatDurationSeconds(item.duration_ms);
+  const videoPreviewSrc =
+    previewUrl && videoPreviewRevision > 0
+      ? `${previewUrl}${previewUrl.includes("?") ? "&" : "?"}pv=${videoPreviewRevision}`
+      : previewUrl;
 
   let previewContent: ReactNode | null = null;
+
+  useEffect(() => {
+    if (retryTimerRef.current != null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    setPreviewError(null);
+    setVideoPreviewRevision(0);
+    setVideoPreviewRetryCount(0);
+    return () => {
+      if (retryTimerRef.current != null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, [item.id, item.kind, previewUrl]);
 
   useEffect(() => {
     onDebug?.("MediaCard initialised", {
@@ -160,39 +432,60 @@ function MediaCard({ media, onSelect, onDebug }: MediaCardProps) {
     });
   }, [fileUrl, item.id, item.kind, onDebug, previewError, previewUrl]);
 
-  if (previewUrl && !previewError) {
-    if (item.kind === "video") {
+  if (item.kind === "video") {
+    if (videoPreviewSrc && !previewError) {
       previewContent = (
-        <video
-          src={previewUrl}
-          playsInline
-          muted
-          preload="metadata"
-          onLoadedData={(event) => {
-            try {
-              event.currentTarget.currentTime = 0;
-              event.currentTarget.pause();
-            } catch {
-              // ignore seek errors
-            }
-          }}
-          onLoadedMetadata={(event) =>
-            onDebug?.("MediaCard video metadata", {
+        <img
+          src={videoPreviewSrc}
+          alt={item.filename}
+          loading="lazy"
+          onLoad={(event) =>
+            onDebug?.("MediaCard video preview loaded", {
               id: item.id,
-              previewUrl,
+              previewUrl: videoPreviewSrc,
               fileUrl,
-              dimensions: {
-                width: event.currentTarget.videoWidth,
-                height: event.currentTarget.videoHeight,
+              naturalSize: {
+                width: event.currentTarget.naturalWidth,
+                height: event.currentTarget.naturalHeight,
               },
-              duration: event.currentTarget.duration,
             })
           }
-          onError={() => setPreviewError("Video preview failed to load")}
+          onError={() => {
+            if (videoPreviewRetryCount >= VIDEO_PREVIEW_MAX_RETRIES) {
+              setPreviewError("Video preview unavailable");
+              return;
+            }
+            if (retryTimerRef.current != null) {
+              window.clearTimeout(retryTimerRef.current);
+            }
+            retryTimerRef.current = window.setTimeout(() => {
+              setVideoPreviewRetryCount((count) => count + 1);
+              setVideoPreviewRevision((revision) => revision + 1);
+            }, VIDEO_PREVIEW_RETRY_DELAY_MS);
+          }}
           className="h-full w-full flex-1 object-cover transition-transform duration-200 group-hover:scale-105"
         />
       );
-    } else if (item.kind === "image" || item.kind === "gif") {
+    } else {
+      previewContent = (
+        <div className="flex h-full w-full flex-1 flex-col items-center justify-center bg-neutral-950 px-4 text-center">
+          <p className="rounded-full border border-neutral-700 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.2em] text-neutral-300">
+            Video
+          </p>
+          {durationLabel && <p className="mt-3 text-sm text-neutral-200">{durationLabel}</p>}
+          {(item.width || item.height) && (
+            <p className="mt-1 text-xs text-neutral-500">
+              {[item.width, item.height].filter(Boolean).join(" × ")}
+            </p>
+          )}
+          <p className="mt-3 text-[11px] text-neutral-500">
+            {previewError ? "Preview unavailable" : "Generating preview..."}
+          </p>
+        </div>
+      );
+    }
+  } else if (previewUrl && !previewError) {
+    if (item.kind === "image" || item.kind === "gif") {
       previewContent = (
         <img
           src={previewUrl}
@@ -220,8 +513,15 @@ function MediaCard({ media, onSelect, onDebug }: MediaCardProps) {
     <button
       type="button"
       onClick={onSelect}
-      className="group relative flex h-56 w-full flex-col overflow-hidden rounded-lg border border-neutral-800 bg-neutral-900/60 text-left shadow-md transition hover:border-neutral-600 hover:shadow-lg"
+      className={`group relative flex h-56 w-full flex-col overflow-hidden rounded-lg border bg-neutral-900/60 text-left shadow-md transition hover:border-neutral-600 hover:shadow-lg ${
+        item.is_missing ? "border-rose-500/50" : "border-neutral-800"
+      }`}
     >
+      {item.is_missing && (
+        <span className="absolute left-2 top-2 z-10 rounded bg-rose-500/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-rose-100">
+          Missing
+        </span>
+      )}
       {previewContent ?? (
         <div className="flex h-full flex-1 flex-col items-center justify-center bg-neutral-950 px-4 text-center text-xs text-neutral-400">
           <p className="font-semibold text-neutral-200">{item.filename}</p>
@@ -253,6 +553,8 @@ interface GalleryFiltersProps {
   onToggleClassification: (classification: MediaClassification) => void;
   selectedTags: Set<string>;
   onToggleTag: (tag: string) => void;
+  missingFilter: "all" | "present" | "missing";
+  onMissingFilterChange: (value: "all" | "present" | "missing") => void;
   onClear: () => void;
 }
 
@@ -269,6 +571,8 @@ function GalleryFilters({
   onToggleClassification,
   selectedTags,
   onToggleTag,
+  missingFilter,
+  onMissingFilterChange,
   onClear,
 }: GalleryFiltersProps) {
   const folderValues = facets?.folders ?? [];
@@ -286,16 +590,17 @@ function GalleryFilters({
           onClick={onClear}
           className="text-emerald-300 transition hover:text-emerald-200 disabled:opacity-50"
           disabled={
-            selectedFolders.size === 0 &&
-            selectedKinds.size === 0 &&
-            selectedPreferences.size === 0 &&
-            selectedClassifications.size === 0 &&
-            selectedTags.size === 0
-          }
-        >
-          Clear all
-        </button>
-      </div>
+          selectedFolders.size === 0 &&
+          selectedKinds.size === 0 &&
+          selectedPreferences.size === 0 &&
+          selectedClassifications.size === 0 &&
+          selectedTags.size === 0 &&
+          missingFilter === "all"
+        }
+      >
+        Clear all
+      </button>
+    </div>
 
       {isLoading ? (
         <p className="text-xs text-neutral-500">Loading facets...</p>
@@ -368,6 +673,24 @@ function GalleryFilters({
               ))
             )}
           </SectionGroup>
+
+          <SectionGroup title="Missing">
+            <TogglePill
+              active={missingFilter === "all"}
+              label="All"
+              onClick={() => onMissingFilterChange("all")}
+            />
+            <TogglePill
+              active={missingFilter === "present"}
+              label="Present"
+              onClick={() => onMissingFilterChange("present")}
+            />
+            <TogglePill
+              active={missingFilter === "missing"}
+              label="Missing"
+              onClick={() => onMissingFilterChange("missing")}
+            />
+          </SectionGroup>
         </div>
       )}
     </div>
@@ -383,6 +706,7 @@ const DEFAULT_KIND_FACETS: FacetCount[] = [
 
 const DEFAULT_PREFERENCE_FACETS: FacetCount[] = [
   { value: "neutral", count: 0 },
+  { value: "favorite", count: 0 },
   { value: "liked", count: 0 },
   { value: "disliked", count: 0 },
 ];
@@ -467,7 +791,7 @@ function GalleryToolbar({
             onChange={(event) => onPageSizeChange(Number(event.target.value))}
             className="rounded border border-neutral-700 bg-neutral-950 px-2 py-1 text-neutral-100"
           >
-            {[24, 48, 96, 144, 192].map((size) => (
+            {PAGE_SIZE_OPTIONS.map((size) => (
               <option key={size} value={size}>
                 {size}
               </option>
@@ -532,6 +856,7 @@ interface MediaModalProps {
 
 function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference, onToggleShuffle, isPreferenceUpdating, onDebug }: MediaModalProps) {
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
+  const currentIndexRef = useRef(initialIndex);
   const [autoAdvance, setAutoAdvance] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
     return window.localStorage.getItem(MODAL_AUTO_ADVANCE_KEY) === "true";
@@ -555,18 +880,41 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
   });
   const mediaRef = useRef<HTMLMediaElement | null>(null);
   const timerRef = useRef<number | undefined>();
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const fullscreenSupported =
+    typeof document !== "undefined" &&
+    Boolean(document.fullscreenEnabled ?? document.exitFullscreen);
+  const favoritePreference: MediaPreference = "favorite";
   const likedPreference: MediaPreference = "liked";
   const dislikedPreference: MediaPreference = "disliked";
   const neutralPreference: MediaPreference = "neutral";
   const [mediaError, setMediaError] = useState<string | null>(null);
 
-  useEffect(() => setCurrentIndex(initialIndex), [initialIndex]);
+  useEffect(() => {
+    currentIndexRef.current = initialIndex;
+    setCurrentIndex(initialIndex);
+  }, [initialIndex]);
+
+  useEffect(() => {
+    currentIndexRef.current = currentIndex;
+  }, [currentIndex]);
+
+  useEffect(() => {
+    if (currentIndexRef.current > items.length - 1) {
+      const clampedIndex = Math.max(0, items.length - 1);
+      currentIndexRef.current = clampedIndex;
+      setCurrentIndex(clampedIndex);
+    }
+  }, [items.length]);
 
   const current = items[currentIndex];
   const item = current?.item;
   const previewUrl = current?.previewUrl ?? null;
   const mediaFileUrl = current?.fileUrl ?? current?.previewUrl ?? null;
   const preference = current?.preference ?? item?.preference ?? neutralPreference;
+  const preferenceLabel =
+    preference.slice(0, 1).toUpperCase() + preference.slice(1).replace(/_/g, " ");
   const hasNext = currentIndex < items.length - 1;
   const hasPrev = currentIndex > 0;
 
@@ -579,33 +927,125 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
 
   const navigate = useCallback(
     (direction: "next" | "prev") => {
-      setCurrentIndex((idx) => {
-        let target = idx;
-        if (direction === "next" && idx < items.length - 1) {
-          target = idx + 1;
-        } else if (direction === "prev" && idx > 0) {
-          target = idx - 1;
-        }
-        if (target !== idx) {
-          onDebug?.("MediaModal navigate request", {
-            direction,
-            from: idx,
-            to: target,
-            total: items.length,
-          });
-          onNavigate(direction);
-        } else {
-          onDebug?.("MediaModal navigate boundary", {
-            direction,
-            index: idx,
-            total: items.length,
-          });
-        }
-        return target;
+      const idx = currentIndexRef.current;
+      let target = idx;
+
+      if (direction === "next" && idx < items.length - 1) {
+        target = idx + 1;
+      } else if (direction === "prev" && idx > 0) {
+        target = idx - 1;
+      }
+
+      if (target === idx) {
+        onDebug?.("MediaModal navigate boundary", {
+          direction,
+          index: idx,
+          total: items.length,
+        });
+        return;
+      }
+
+      currentIndexRef.current = target;
+      setCurrentIndex(target);
+
+      onDebug?.("MediaModal navigate request", {
+        direction,
+        from: idx,
+        to: target,
+        total: items.length,
       });
+      onNavigate(direction);
     },
     [items.length, onDebug, onNavigate],
   );
+
+  const toggleFullscreen = useCallback(async () => {
+    if (!fullscreenSupported || typeof document === "undefined") return;
+    const target = modalRef.current;
+    if (!target) return;
+
+    try {
+      if (document.fullscreenElement === target) {
+        if (typeof document.exitFullscreen === "function") {
+          await document.exitFullscreen();
+        }
+      } else if (typeof target.requestFullscreen === "function") {
+        await target.requestFullscreen();
+      }
+    } catch (error) {
+      onDebug?.("MediaModal fullscreen toggle failed", {
+        error:
+          error instanceof Error
+            ? { name: error.name, message: error.message, stack: error.stack }
+            : String(error),
+      });
+    }
+  }, [fullscreenSupported, onDebug]);
+
+  const seekBySeconds = useCallback((deltaSeconds: number) => {
+    const node = mediaRef.current;
+    if (!node) return;
+    const duration = node.duration;
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    const nextTime = Math.min(Math.max(node.currentTime + deltaSeconds, 0), duration);
+    if (Number.isFinite(nextTime)) {
+      node.currentTime = nextTime;
+    }
+  }, []);
+
+  const seekByVideoPercent = useCallback(
+    (percent: number) => {
+      if (item?.kind !== "video") return;
+      const node = mediaRef.current;
+      if (!node) return;
+      const duration = node.duration;
+      if (!Number.isFinite(duration) || duration <= 0) return;
+      const delta = duration * percent;
+      const nextTime = Math.min(Math.max(node.currentTime + delta, 0), duration);
+      if (Number.isFinite(nextTime)) {
+        node.currentTime = nextTime;
+      }
+    },
+    [item?.kind],
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+
+    const handleFullscreenChange = () => {
+      const target = modalRef.current;
+      const active = Boolean(target && document.fullscreenElement === target);
+      setIsFullscreen(active);
+      if (active) {
+        onDebug?.("MediaModal fullscreen entered", { id: item?.id });
+      } else if (document.fullscreenElement == null) {
+        onDebug?.("MediaModal fullscreen exited", { id: item?.id });
+      }
+    };
+
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+    handleFullscreenChange();
+
+    return () => {
+      document.removeEventListener("fullscreenchange", handleFullscreenChange);
+    };
+  }, [item?.id, onDebug]);
+
+  useEffect(() => {
+    return () => {
+      if (
+        typeof document !== "undefined" &&
+        document.fullscreenElement === modalRef.current &&
+        typeof document.exitFullscreen === "function"
+      ) {
+        document
+          .exitFullscreen()
+          .catch(() => {
+            /* ignore fullscreen exit errors on cleanup */
+          });
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -642,7 +1082,7 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
         return;
       }
 
-      if (lower === "s") {
+      if (lower === "n") {
         event.preventDefault();
         onToggleShuffle();
         return;
@@ -654,9 +1094,45 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
         return;
       }
 
-      if (lower === "l" && item) {
+      if (lower === "s") {
+        event.preventDefault();
+        seekByVideoPercent(0.2);
+        return;
+      }
+
+      if (lower === "w") {
+        event.preventDefault();
+        seekBySeconds(5);
+        return;
+      }
+
+      if (lower === "a") {
+        event.preventDefault();
+        seekByVideoPercent(-0.2);
+        return;
+      }
+
+      if (lower === "q") {
+        event.preventDefault();
+        seekBySeconds(-5);
+        return;
+      }
+
+      if (event.shiftKey && lower === "f") {
+        event.preventDefault();
+        toggleFullscreen();
+        return;
+      }
+
+      if (lower === "c" && item) {
         event.preventDefault();
         onSetPreference(item.id, likedPreference);
+        return;
+      }
+
+      if (lower === "f" && item) {
+        event.preventDefault();
+        onSetPreference(item.id, favoritePreference);
         return;
       }
 
@@ -675,7 +1151,19 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
 
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [item, navigate, onClose, onSetPreference, onToggleShuffle]);
+  }, [
+    dislikedPreference,
+    favoritePreference,
+    item,
+    likedPreference,
+    navigate,
+    onClose,
+    onSetPreference,
+    onToggleShuffle,
+    seekBySeconds,
+    seekByVideoPercent,
+    toggleFullscreen,
+  ]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -699,32 +1187,35 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
 
   useEffect(() => {
     const loaders: Array<HTMLImageElement | HTMLVideoElement | HTMLAudioElement> = [];
-    const indices = [currentIndex + 1, currentIndex - 1];
-    indices.forEach((idx) => {
-      if (idx < 0 || idx >= items.length) return;
-      const neighbour = items[idx];
-      const url = neighbour.fileUrl ?? neighbour.previewUrl;
-      if (!url) return;
-      if (neighbour.item.kind === "image" || neighbour.item.kind === "gif") {
-        const img = new Image();
-        img.src = url;
-        loaders.push(img as HTMLImageElement);
-      } else if (neighbour.item.kind === "video") {
-        const video = document.createElement("video");
-        video.preload = "metadata";
-        video.src = url;
-        video.muted = true;
-        video.load();
-        loaders.push(video);
-      } else if (neighbour.item.kind === "audio") {
-        const audio = document.createElement("audio");
-        audio.preload = "metadata";
-        audio.src = url;
-        audio.load();
-        loaders.push(audio);
-      }
-    });
+    const preloadTimer = window.setTimeout(() => {
+      const indices = [currentIndex + 1, currentIndex - 1];
+      indices.forEach((idx) => {
+        if (idx < 0 || idx >= items.length) return;
+        const neighbour = items[idx];
+        const url = neighbour.fileUrl ?? neighbour.previewUrl;
+        if (!url) return;
+        if (neighbour.item.kind === "image" || neighbour.item.kind === "gif") {
+          const img = new Image();
+          img.src = url;
+          loaders.push(img as HTMLImageElement);
+        } else if (neighbour.item.kind === "video") {
+          const video = document.createElement("video");
+          video.preload = "metadata";
+          video.src = url;
+          video.muted = true;
+          video.load();
+          loaders.push(video);
+        } else if (neighbour.item.kind === "audio") {
+          const audio = document.createElement("audio");
+          audio.preload = "metadata";
+          audio.src = url;
+          audio.load();
+          loaders.push(audio);
+        }
+      });
+    }, MODAL_NEIGHBOR_PRELOAD_DELAY_MS);
     return () => {
+      window.clearTimeout(preloadTimer);
       loaders.forEach((loader) => {
         try {
           loader.src = "";
@@ -809,6 +1300,24 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
 
   const isVideo = item.kind === "video" && Boolean(mediaFileUrl);
   const isAudio = item.kind === "audio" && Boolean(mediaFileUrl);
+  const showDetailPanels = !isFullscreen;
+  const mediaColumnClass = isFullscreen
+    ? "flex flex-1 min-h-0 flex-col gap-4"
+    : "flex flex-col gap-4 overflow-auto";
+  const mediaWrapperClass = isFullscreen
+    ? "flex flex-1 min-h-0 w-full items-center justify-center"
+    : "flex items-center justify-center";
+  const videoSizingClass = isFullscreen
+    ? "h-full w-full object-contain"
+    : "max-h-[70vh] w-full rounded-lg";
+  const imageSizingClass = isFullscreen
+    ? "h-full w-full object-contain"
+    : "max-h-[70vh] w-auto rounded-lg object-contain";
+  const controlSectionClass = `${
+    isFullscreen
+      ? "mt-auto rounded-lg border border-neutral-800/60 bg-neutral-950/80 p-4 backdrop-blur-sm"
+      : "mt-2"
+  } flex flex-col gap-3 text-xs text-neutral-400 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between`;
 
   const mediaContent = (() => {
     if (isVideo && mediaFileUrl) {
@@ -827,7 +1336,7 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
             }
           }}
           onError={() => setMediaError("Video failed to load")}
-          className="max-h-[70vh] w-full rounded-lg"
+          className={videoSizingClass}
         />
       );
     }
@@ -862,7 +1371,7 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
         <img
           src={previewUrl}
           alt={item.filename}
-          className="max-h-[70vh] w-auto rounded-lg object-contain"
+          className={imageSizingClass}
           onError={() => setMediaError("Image failed to load")}
         />
       );
@@ -875,8 +1384,15 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
   })();
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6">
-      <div className="relative flex max-h-[90vh] w-full max-w-5xl flex-col gap-4 overflow-hidden rounded-lg border border-neutral-700 bg-neutral-950 p-6">
+    <div
+      ref={modalRef}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6"
+    >
+      <div
+        className={`relative flex w-full flex-col gap-4 overflow-hidden rounded-lg border border-neutral-700 bg-neutral-950 p-6 ${
+          isFullscreen ? "h-full max-h-none max-w-none" : "max-h-[90vh] max-w-5xl"
+        }`}
+      >
         <button
           type="button"
           onClick={onClose}
@@ -884,31 +1400,35 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
         >
           Close
         </button>
-        <div className="flex flex-col gap-4 overflow-auto">
-          <div className="flex items-center justify-between text-sm text-neutral-400">
-            <span className="font-medium text-neutral-100">{item.filename}</span>
-            <div className="flex gap-3 text-xs uppercase tracking-wide">
-              <span>{item.kind}</span>
-              <span>{item.classification}</span>
-              <span>{preference}</span>
+        <div className={mediaColumnClass}>
+          {showDetailPanels && (
+            <div className="flex items-center justify-between text-sm text-neutral-400">
+              <span className="font-medium text-neutral-100">{item.filename}</span>
+              <div className="flex gap-3 text-xs uppercase tracking-wide">
+                <span>{item.kind}</span>
+                <span>{item.classification}</span>
+                <span>{preferenceLabel}</span>
+              </div>
             </div>
-          </div>
-      <div className="flex items-center justify-center">{mediaContent}</div>
-      {mediaError && (
-        <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-          {mediaError}
+          )}
+          <div className={mediaWrapperClass}>{mediaContent}</div>
+          {mediaError && (
+            <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+              {mediaError}
+            </div>
+          )}
+          {showDetailPanels && (
+            <div className="grid gap-2 text-xs text-neutral-400 md:grid-cols-2">
+              <span>Path: {item.path}</span>
+              <span>Library: {item.library_id}</span>
+              {item.relative_dir && <span>Folder: {item.relative_dir}</span>}
+              {item.size_bytes && <span>Size: {(item.size_bytes / (1024 * 1024)).toFixed(2)} MB</span>}
+              {item.duration_ms && <span>Duration: {(item.duration_ms / 1000).toFixed(1)} s</span>}
+              {item.width && item.height && <span>Resolution: {item.width}×{item.height}</span>}
+            </div>
+          )}
         </div>
-      )}
-          <div className="grid gap-2 text-xs text-neutral-400 md:grid-cols-2">
-            <span>Path: {item.path}</span>
-            <span>Library: {item.library_id}</span>
-            {item.relative_dir && <span>Folder: {item.relative_dir}</span>}
-            {item.size_bytes && <span>Size: {(item.size_bytes / (1024 * 1024)).toFixed(2)} MB</span>}
-            {item.duration_ms && <span>Duration: {(item.duration_ms / 1000).toFixed(1)} s</span>}
-            {item.width && item.height && <span>Resolution: {item.width}×{item.height}</span>}
-          </div>
-        </div>
-        <div className="mt-2 flex flex-col gap-3 text-xs text-neutral-400 sm:flex-row sm:items-center sm:justify-between">
+        <div className={controlSectionClass}>
           <div className="flex gap-2">
             <button
               type="button"
@@ -926,6 +1446,23 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
             >
               Next
             </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              disabled={!fullscreenSupported}
+              aria-pressed={isFullscreen}
+              title="Toggle fullscreen (Shift+F)"
+              className={`rounded border px-3 py-1 transition ${
+                isFullscreen
+                  ? "border-sky-400 bg-sky-500/20 text-sky-100"
+                  : "border-neutral-700 text-neutral-200 hover:border-sky-400 hover:text-sky-100"
+              } disabled:opacity-40 disabled:cursor-not-allowed`}
+            >
+              {isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+            </button>
+            <span className="text-[10px] uppercase tracking-wide text-neutral-500">Shift+F</span>
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <label className="flex items-center gap-2">
@@ -981,8 +1518,25 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-neutral-300">Preference:</span>
-            <button
-              type="button"
+        <button
+          type="button"
+          onClick={() =>
+            onSetPreference(
+              item.id,
+              preference === favoritePreference ? neutralPreference : favoritePreference,
+            )
+          }
+          disabled={isPreferenceUpdating}
+          className={`rounded border px-3 py-1 transition ${
+            preference === favoritePreference
+              ? "border-amber-400 bg-amber-500/30 text-amber-100"
+              : "border-neutral-700 text-neutral-200 hover:border-amber-400 hover:text-amber-100"
+          } ${isPreferenceUpdating ? "opacity-60" : ""}`}
+        >
+          {preference === favoritePreference ? "Favorited" : "Favorite"}
+        </button>
+        <button
+          type="button"
           onClick={() =>
             onSetPreference(item.id, preference === likedPreference ? neutralPreference : likedPreference)
           }
@@ -1035,10 +1589,7 @@ interface GallerySectionProps {
 
 export function GallerySection({ libraries }: GallerySectionProps) {
   const queryClient = useQueryClient();
-  const apiBaseUrl = useMemo(
-    () => import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000/api",
-    [],
-  );
+  const apiBaseUrl = API_BASE_URL;
 
   const [libraryFilter, setLibraryFilter] = useState<number | "all">("all");
   const [trashSummary, setTrashSummary] = useState<TrashDislikedSummary | null>(null);
@@ -1047,6 +1598,7 @@ export function GallerySection({ libraries }: GallerySectionProps) {
   const [selectedPreferences, setSelectedPreferences] = useState<Set<MediaPreference>>(new Set());
   const [selectedClassifications, setSelectedClassifications] = useState<Set<MediaClassification>>(new Set());
   const [selectedTags, setSelectedTags] = useState<Set<string>>(new Set());
+  const [missingFilter, setMissingFilter] = useState<"all" | "present" | "missing">("all");
   const [search, setSearch] = useState("");
   const debouncedSearch = useDebouncedValue(search, 300);
 
@@ -1090,13 +1642,19 @@ export function GallerySection({ libraries }: GallerySectionProps) {
       trashSummary.skipped_missing +
       trashSummary.skipped_outside_library +
       trashSummary.skipped_already_trashed;
-    const parts = [
-      `Moved ${trashSummary.moved} file${trashSummary.moved === 1 ? "" : "s"} to trash`,
-    ];
-    if (skippedTotal) {
-      parts.push(`skipped ${skippedTotal}`);
+    const removedMissing = trashSummary.removed_missing ?? 0;
+    const remainingSkipped = Math.max(skippedTotal - removedMissing, 0);
+    const parts: string[] = [];
+    parts.push(`Moved ${trashSummary.moved} file${trashSummary.moved === 1 ? "" : "s"} to trash`);
+    if (removedMissing > 0) {
+      parts.push(
+        `removed ${removedMissing} missing item${removedMissing === 1 ? "" : "s"} from the library`,
+      );
     }
-    if (trashSummary.failed) {
+    if (remainingSkipped > 0) {
+      parts.push(`skipped ${remainingSkipped}`);
+    }
+    if (trashSummary.failed > 0) {
       parts.push(`failed ${trashSummary.failed}`);
     }
     return parts.join("; ");
@@ -1125,6 +1683,8 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     if (preferenceFilters.length) params.preferences = preferenceFilters;
     if (classificationFilters.length) params.classifications = classificationFilters;
     if (tagFilters.length) params.tags = tagFilters;
+    if (missingFilter === "missing") params.is_missing = true;
+    if (missingFilter === "present") params.is_missing = false;
     if (debouncedSearch.trim()) params.search = debouncedSearch.trim();
     if (shuffleEnabled) {
       params.shuffle = true;
@@ -1140,9 +1700,30 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     preferenceFilters,
     classificationFilters,
     tagFilters,
+    missingFilter,
     debouncedSearch,
     shuffleEnabled,
     shuffleSeed,
+  ]);
+
+  const rerollFilters = useMemo<ShuffleRerollRequest>(() => {
+    const params: ShuffleRerollRequest = {};
+    if (libraryIdParam != null) params.library_id = libraryIdParam;
+    if (folderFilters.length) params.folders = folderFilters;
+    if (kindFilters.length) params.kinds = kindFilters;
+    if (preferenceFilters.length) params.preferences = preferenceFilters;
+    if (classificationFilters.length) params.classifications = classificationFilters;
+    if (tagFilters.length) params.tags = tagFilters;
+    if (debouncedSearch.trim()) params.search = debouncedSearch.trim();
+    return params;
+  }, [
+    libraryIdParam,
+    folderFilters,
+    kindFilters,
+    preferenceFilters,
+    classificationFilters,
+    tagFilters,
+    debouncedSearch,
   ]);
 
   const queryKey = useMemo(() => ["media", "gallery", queryParams], [queryParams]);
@@ -1154,10 +1735,9 @@ export function GallerySection({ libraries }: GallerySectionProps) {
   });
 
   const mediaPage = mediaQuery.data;
-  const mediaItems = mediaPage?.items ?? [];
-  const [preferenceOverrides, setPreferenceOverrides] = useState<Record<number, MediaPreference>>({});
+  const mediaItems = useMemo(() => mediaPage?.items ?? [], [mediaPage]);
   const [pendingPreferenceIds, setPendingPreferenceIds] = useState<Set<number>>(new Set());
-  const debugEnabled = import.meta.env.DEV;
+  const debugEnabled = useMemo(() => isGalleryDebugEnabled(), []);
   const [debugMessages, setDebugMessages] = useState<string[]>([]);
 
   const logDebug = useCallback(
@@ -1215,10 +1795,10 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     () =>
       mediaItems.map((item) => {
         const urls = buildMediaUrls(item, apiBaseUrl);
-        const preference = preferenceOverrides[item.id] ?? item.preference;
+        const preference = item.preference;
         return { item: { ...item, preference }, ...urls, preference } satisfies EnrichedMedia;
       }),
-    [mediaItems, apiBaseUrl, preferenceOverrides],
+    [mediaItems, apiBaseUrl],
   );
 
   useEffect(() => {
@@ -1268,29 +1848,18 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     if (shuffleEnabled && mediaPage.shuffle_seed != null) {
       nextParams.shuffle_seed = mediaPage.shuffle_seed;
     }
-    queryClient.prefetchQuery({
-      queryKey: ["media", "gallery", nextParams],
-      queryFn: () => fetchMedia(nextParams),
-    });
+    const timer = window.setTimeout(() => {
+      queryClient.prefetchQuery({
+        queryKey: ["media", "gallery", nextParams],
+        queryFn: () => fetchMedia(nextParams),
+      });
+    }, NEXT_PAGE_PREFETCH_DELAY_MS);
+    return () => window.clearTimeout(timer);
   }, [mediaPage, page, queryClient, queryParams, shuffleEnabled]);
 
   const totalItems = mediaPage?.total ?? 0;
   const totalPages = totalItems > 0 ? Math.ceil(totalItems / pageSize) : 1;
   const hasNext = Boolean(mediaPage?.has_next);
-
-  useEffect(() => {
-    setPreferenceOverrides((current) => {
-      const updated = { ...current };
-      let changed = false;
-      for (const item of mediaItems) {
-        if (updated[item.id] && updated[item.id] === item.preference) {
-          delete updated[item.id];
-          changed = true;
-        }
-      }
-      return changed ? updated : current;
-    });
-  }, [mediaItems]);
 
   useEffect(() => {
     if (!mediaPage) return;
@@ -1309,6 +1878,7 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     preferenceFilters,
     classificationFilters,
     tagFilters,
+    missingFilter,
     debouncedSearch,
     shuffleEnabled,
     pageSize,
@@ -1317,6 +1887,9 @@ export function GallerySection({ libraries }: GallerySectionProps) {
   const facetsQuery = useQuery({
     queryKey: ["media", "facets", libraryIdParam ?? "all"],
     queryFn: () => fetchMediaFacets(libraryIdParam),
+    enabled: mediaQuery.isSuccess,
+    staleTime: FACETS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   useEffect(() => {
@@ -1410,6 +1983,27 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     });
   }, [shuffleSeed]);
 
+  const rerollShuffleMutation = useMutation<ShuffleRerollResponse, unknown, ShuffleRerollRequest>({
+    mutationFn: (filters) => rerollShuffleKeys(filters),
+    onMutate: (filters) => {
+      logDebug("Shuffle reroll requested", { filters });
+    },
+    onSuccess: (result, filters) => {
+      logDebug("Shuffle reroll success", { filters, updated: result.updated });
+      queryClient.invalidateQueries({ queryKey });
+      mediaQuery.refetch();
+    },
+    onError: (error, filters) => {
+      logDebug("Shuffle reroll error", {
+        filters,
+        error:
+          error instanceof Error
+            ? { name: error.name, message: error.message, stack: error.stack }
+            : String(error),
+      });
+    },
+  });
+
   const trashDislikedMutation = useMutation<TrashDislikedSummary, unknown, number>({
     mutationFn: (targetLibraryId) => trashDislikedMedia(targetLibraryId),
     onMutate: (libraryId) => {
@@ -1434,27 +2028,80 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     },
   });
 
-  const updateMediaMutation = useMutation({
-    mutationFn: ({ mediaId, payload }: { mediaId: number; payload: MediaUpdatePayload }) =>
+  const updateMediaMutation = useMutation<
+    MediaItem,
+    unknown,
+    MediaUpdateMutationVariables,
+    MediaUpdateMutationContext
+  >({
+    mutationFn: ({ mediaId, payload }) =>
       updateMedia(mediaId, payload),
+    onMutate: async (variables) => {
+      await queryClient.cancelQueries({ queryKey: ["media", "gallery"] });
+
+      const previousPages = queryClient.getQueriesData<MediaPage>({
+        queryKey: ["media", "gallery"],
+      });
+      const previousFacets = queryClient.getQueriesData<MediaFacets>({
+        queryKey: ["media", "facets"],
+      });
+      const previousItem = findMediaItem(previousPages, variables.mediaId);
+
+      if (!previousItem) {
+        return {
+          previousFacets,
+          previousItem: null,
+          previousPages,
+        };
+      }
+
+      const optimisticItem = applyMediaUpdate(previousItem, variables.payload);
+      for (const [galleryQueryKey, page] of previousPages) {
+        queryClient.setQueryData<MediaPage>(
+          galleryQueryKey,
+          updateMediaPageForQuery(page, galleryQueryKey, variables.mediaId, () => optimisticItem),
+        );
+      }
+
+      for (const [facetQueryKey, facets] of previousFacets) {
+        if (!queryMatchesFacetLibrary(facetQueryKey, previousItem.library_id)) {
+          continue;
+        }
+        queryClient.setQueryData<MediaFacets>(
+          facetQueryKey,
+          updateMediaFacets(facets, previousItem, optimisticItem),
+        );
+      }
+
+      return {
+        previousFacets,
+        previousItem,
+        previousPages,
+      };
+    },
     onSuccess: (updated, variables) => {
       logDebug("Preference update success", {
         updatedId: updated.id,
         preference: updated.preference,
         request: variables,
       });
-      queryClient.invalidateQueries({ queryKey: ["media"] });
-      queryClient.invalidateQueries({ queryKey: ["media", "facets"] });
-    },
-    onError: (error, variables) => {
-      setPreferenceOverrides((current) => {
-        const updated = { ...current };
-        if (updated[variables.mediaId]) {
-          delete updated[variables.mediaId];
-          return updated;
-        }
-        return current;
+      const cachedPages = queryClient.getQueriesData<MediaPage>({
+        queryKey: ["media", "gallery"],
       });
+      for (const [galleryQueryKey, page] of cachedPages) {
+        queryClient.setQueryData<MediaPage>(
+          galleryQueryKey,
+          updateMediaPageForQuery(page, galleryQueryKey, variables.mediaId, () => updated),
+        );
+      }
+    },
+    onError: (error, variables, context) => {
+      for (const [cachedQueryKey, page] of context?.previousPages ?? []) {
+        queryClient.setQueryData(cachedQueryKey, page);
+      }
+      for (const [cachedQueryKey, facets] of context?.previousFacets ?? []) {
+        queryClient.setQueryData(cachedQueryKey, facets);
+      }
       logDebug("Preference update error", {
         request: variables,
         error:
@@ -1468,7 +2115,6 @@ export function GallerySection({ libraries }: GallerySectionProps) {
   const handleSetPreference = useCallback(
     (mediaId: number, preference: MediaPreference) => {
       logDebug("Preference update requested", { mediaId, preference });
-      setPreferenceOverrides((current) => ({ ...current, [mediaId]: preference }));
       setPendingPreferenceIds((current) => {
         const next = new Set(current);
         next.add(mediaId);
@@ -1514,6 +2160,7 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     setSelectedPreferences(new Set());
     setSelectedClassifications(new Set());
     setSelectedTags(new Set());
+    setMissingFilter("all");
   };
 
   return (
@@ -1534,9 +2181,44 @@ export function GallerySection({ libraries }: GallerySectionProps) {
         onRefresh={() => mediaQuery.refetch()}
       />
       {shuffleEnabled && (
-        <div className="flex items-center gap-2 rounded border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-200">
-          <span className="font-semibold uppercase tracking-wide">Shuffle</span>
-          <span className="text-neutral-300">seed: {shuffleSeed ?? "—"}</span>
+        <div className="space-y-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-emerald-200">
+            <span className="font-semibold uppercase tracking-wide">Shuffle</span>
+            <span className="text-neutral-300">seed: {shuffleSeed ?? "-"}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-neutral-300">
+            <button
+              type="button"
+              onClick={() => rerollShuffleMutation.mutate(rerollFilters)}
+              disabled={rerollShuffleMutation.isPending}
+              className={`rounded border px-2 py-1 transition ${
+                rerollShuffleMutation.isPending
+                  ? "cursor-not-allowed border-emerald-500/40 text-emerald-300/70"
+                  : "border-emerald-500/70 text-emerald-100 hover:border-emerald-400 hover:text-emerald-50"
+              }`}
+            >
+              {rerollShuffleMutation.isPending ? "Rerolling..." : "Reroll order"}
+            </button>
+            {rerollShuffleMutation.isPending && (
+              <span className="text-neutral-400">Recomputing shuffle keys…</span>
+            )}
+            {!rerollShuffleMutation.isPending &&
+              rerollShuffleMutation.data &&
+              rerollShuffleMutation.data.updated > 0 && (
+                <span className="text-neutral-400">
+                  Updated {rerollShuffleMutation.data.updated}{" "}
+                  {rerollShuffleMutation.data.updated === 1 ? "item" : "items"}.
+                </span>
+              )}
+            {!rerollShuffleMutation.isPending &&
+              rerollShuffleMutation.data &&
+              rerollShuffleMutation.data.updated === 0 && (
+                <span className="text-neutral-400">No items matched the current filters.</span>
+              )}
+            {rerollShuffleMutation.isError && (
+              <span className="text-red-300">Failed to reroll shuffle order.</span>
+            )}
+          </div>
         </div>
       )}
 
@@ -1556,6 +2238,8 @@ export function GallerySection({ libraries }: GallerySectionProps) {
           }
           selectedTags={selectedTags}
           onToggleTag={(tag) => toggleSetValue(setSelectedTags, tag)}
+          missingFilter={missingFilter}
+          onMissingFilterChange={setMissingFilter}
           onClear={clearFilters}
         />
 
@@ -1605,6 +2289,42 @@ export function GallerySection({ libraries }: GallerySectionProps) {
           {(trashStatusMessage || trashDislikedMutation.isError) && (
             <div className="space-y-1 text-xs">
               {trashStatusMessage && <p className="text-neutral-500">{trashStatusMessage}</p>}
+              {trashSummary && trashSummary.missing_details.length > 0 && (
+                <div className="space-y-1 text-neutral-500">
+                  <p>
+                    Removed missing files (showing{" "}
+                    {Math.min(trashSummary.missing_details.length, TRASH_DETAIL_LIMIT)} of{" "}
+                    {trashSummary.missing_details.length}):
+                  </p>
+                  <ul className="list-disc space-y-0.5 pl-4">
+                    {trashSummary.missing_details.slice(0, TRASH_DETAIL_LIMIT).map((item) => (
+                      <li key={`missing-${item.media_id}`}>{item.path}</li>
+                    ))}
+                    {trashSummary.missing_details.length > TRASH_DETAIL_LIMIT && (
+                      <li>…and more</li>
+                    )}
+                  </ul>
+                </div>
+              )}
+              {trashSummary && trashSummary.failure_details.length > 0 && (
+                <div className="space-y-1 text-red-300">
+                  <p>
+                    Failed to move (showing{" "}
+                    {Math.min(trashSummary.failure_details.length, TRASH_DETAIL_LIMIT)} of{" "}
+                    {trashSummary.failure_details.length}):
+                  </p>
+                  <ul className="list-disc space-y-0.5 pl-4">
+                    {trashSummary.failure_details.slice(0, TRASH_DETAIL_LIMIT).map((item) => (
+                      <li key={`failure-${item.media_id}`}>
+                        {item.path} — {item.reason}
+                      </li>
+                    ))}
+                    {trashSummary.failure_details.length > TRASH_DETAIL_LIMIT && (
+                      <li>…and more</li>
+                    )}
+                  </ul>
+                </div>
+              )}
               {trashDislikedMutation.isError && (
                 <p className="text-red-400">Failed to move disliked media to trash.</p>
               )}

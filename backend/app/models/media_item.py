@@ -20,6 +20,7 @@ class MediaKind(str, Enum):
 class MediaPreference(str, Enum):
     NEUTRAL = "neutral"
     LIKED = "liked"
+    FAVORITE = "favorite"
     DISLIKED = "disliked"
 
 
@@ -33,10 +34,32 @@ class MediaClassification(str, Enum):
     ARCHIVE = "archive"
 
 
+class MediaProbeStatus(str, Enum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class MediaPreviewStatus(str, Enum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    DONE = "done"
+    FAILED = "failed"
+
+
 class MediaItem(SQLModel, table=True):
     """Represents a single media asset stored in a library."""
 
     __tablename__ = "media_items"
+    __table_args__ = (
+        sa.Index(
+            "ix_media_items_library_created_at_id",
+            "library_id",
+            sa.text("created_at DESC"),
+            sa.text("id DESC"),
+        ),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     library_id: int = Field(foreign_key="libraries.id", nullable=False, index=True)
@@ -69,3 +92,37 @@ class MediaItem(SQLModel, table=True):
     modified_at: datetime = Field(default_factory=datetime.utcnow, nullable=False)
     created_at: datetime = Field(default_factory=datetime.utcnow, nullable=False, index=True)
     is_missing: bool = Field(default=False, index=True)
+    probe_status: MediaProbeStatus = Field(
+        default=MediaProbeStatus.DONE,
+        sa_column=sa.Column(
+            sa.Enum(
+                MediaProbeStatus,
+                values_callable=lambda enum: [item.value for item in enum],
+                native_enum=False,
+                name="mediaprobestatus",
+            ),
+            nullable=False,
+            index=True,
+        ),
+    )
+    probe_priority: int = Field(default=0, index=True)
+    probe_requested_at: Optional[datetime] = Field(default=None, index=True)
+    probe_started_at: Optional[datetime] = Field(default=None)
+    probe_error: Optional[str] = Field(default=None, max_length=512)
+    preview_status: MediaPreviewStatus = Field(
+        default=MediaPreviewStatus.DONE,
+        sa_column=sa.Column(
+            sa.Enum(
+                MediaPreviewStatus,
+                values_callable=lambda enum: [item.value for item in enum],
+                native_enum=False,
+                name="mediapreviewstatus",
+            ),
+            nullable=False,
+            index=True,
+        ),
+    )
+    preview_priority: int = Field(default=0, index=True)
+    preview_requested_at: Optional[datetime] = Field(default=None, index=True)
+    preview_started_at: Optional[datetime] = Field(default=None)
+    preview_error: Optional[str] = Field(default=None, max_length=512)

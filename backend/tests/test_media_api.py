@@ -12,7 +12,7 @@ import shutil
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import SQLModel
+from sqlmodel import SQLModel, select
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_DB_DIR = REPO_ROOT / ".var" / "pytest_dbs"
@@ -107,7 +107,7 @@ async def seed_media_async() -> Library:
             filename="photo.jpg",
             extension=".jpg",
             kind=MediaKind.IMAGE,
-            preference=MediaPreference.LIKED,
+            preference=MediaPreference.FAVORITE,
             classification=MediaClassification.GENERAL,
             size_bytes=1_024,
             sha1="a" * 40,
@@ -143,6 +143,18 @@ async def seed_media_async() -> Library:
         await session.commit()
 
     return library
+
+
+async def get_shuffle_keys(library_id: int) -> list[int]:
+    async with get_session_factory()() as session:
+        stmt = (
+            select(MediaItem.shuffle_key)
+            .where(MediaItem.library_id == library_id)
+            .order_by(MediaItem.id)
+        )
+        result = await session.exec(stmt)
+        return [int(value) for value in result.all()]
+
 
 async def seed_disliked_media_async(root: Path) -> tuple[Library, Path, Path]:
     albums_dir = root / "albums"
@@ -302,6 +314,15 @@ def test_list_media_supports_filters(client: TestClient) -> None:
     assert len(classification_payload["items"]) == 1
     assert classification_payload["items"][0]["filename"] == "video.mp4"
 
+    preference_response = client.get(
+        f"{api_prefix}/media/",
+        params=[("library_id", library.id), ("preferences", "favorite")],
+    )
+    assert preference_response.status_code == 200
+    preference_payload = preference_response.json()
+    assert len(preference_payload["items"]) == 1
+    assert preference_payload["items"][0]["filename"] == "photo.jpg"
+
     tag_response = client.get(
         f"{api_prefix}/media/",
         params=[("library_id", library.id), ("tags", "featured")],
@@ -343,6 +364,44 @@ def test_list_media_shuffle_seed_persists(client: TestClient) -> None:
     ]
 
 
+def test_reroll_shuffle_keys_for_library(client: TestClient) -> None:
+    library = asyncio.run(seed_media_async())
+    api_prefix = get_settings().api_prefix.rstrip("/")
+
+    initial_keys = asyncio.run(get_shuffle_keys(library.id))
+    response = client.post(
+        f"{api_prefix}/media/shuffle/reroll",
+        json={"library_id": library.id},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["updated"] == len(initial_keys)
+
+    updated_keys = asyncio.run(get_shuffle_keys(library.id))
+    assert len(updated_keys) == len(initial_keys)
+    # At least one key should change after a reroll.
+    assert any(old != new for old, new in zip(initial_keys, updated_keys))
+    assert all(key > 0 for key in updated_keys)
+
+
+def test_reroll_shuffle_keys_respects_filters(client: TestClient) -> None:
+    library = asyncio.run(seed_media_async())
+    api_prefix = get_settings().api_prefix.rstrip("/")
+
+    initial_keys = asyncio.run(get_shuffle_keys(library.id))
+    response = client.post(
+        f"{api_prefix}/media/shuffle/reroll",
+        json={"library_id": library.id, "tags": ["featured"]},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["updated"] == 1
+
+    updated_keys = asyncio.run(get_shuffle_keys(library.id))
+    assert sum(1 for old, new in zip(initial_keys, updated_keys) if old != new) == 1
+    assert all(key > 0 for key in updated_keys)
+
+
 def test_media_facets_summary(client: TestClient) -> None:
     library = asyncio.run(seed_media_async())
 
@@ -357,6 +416,9 @@ def test_media_facets_summary(client: TestClient) -> None:
 
     kinds = {facet["value"] for facet in facets["kinds"]}
     assert kinds == {"image", "video"}
+
+    preferences = {facet["value"] for facet in facets["preferences"]}
+    assert preferences == {"favorite", "neutral"}
 
     classifications = {facet["value"] for facet in facets["classifications"]}
     assert classifications == {"general", "sensitive"}
@@ -393,6 +455,23 @@ def test_update_media_preference(client: TestClient) -> None:
     assert fetched["preference"] == MediaPreference.LIKED.value
 
 
+def test_media_schema_includes_gallery_sort_index(client: TestClient) -> None:
+    assert CURRENT_DB_PATH is not None
+
+    import sqlite3
+
+    connection = sqlite3.connect(CURRENT_DB_PATH)
+    try:
+        indexes = {
+            row[1]
+            for row in connection.execute("PRAGMA index_list('media_items')")
+        }
+    finally:
+        connection.close()
+
+    assert "ix_media_items_library_created_at_id" in indexes
+
+
 def test_trash_disliked_moves_media_to_trash(client: TestClient) -> None:
     root = TEST_MEDIA_ROOT / f"trash_case_{uuid4().hex}"
     try:
@@ -403,6 +482,9 @@ def test_trash_disliked_moves_media_to_trash(client: TestClient) -> None:
         assert response.status_code == 200
         payload = response.json()
         assert payload["moved"] == 1
+        assert payload["removed_missing"] == 0
+        assert payload["missing_details"] == []
+        assert payload["failure_details"] == []
         trash_dirs = {Path(entry) for entry in payload["trash_directories"]}
         assert (root / "trash") in trash_dirs
         assert not disliked_path.exists()
@@ -420,5 +502,45 @@ def test_trash_disliked_moves_media_to_trash(client: TestClient) -> None:
         assert repeat.status_code == 200
         repeat_payload = repeat.json()
         assert repeat_payload["moved"] == 0
+        assert repeat_payload["removed_missing"] == 0
+        assert repeat_payload["missing_details"] == []
+        assert repeat_payload["failure_details"] == []
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_trash_disliked_removes_missing_records(client: TestClient) -> None:
+    root = TEST_MEDIA_ROOT / f"trash_missing_{uuid4().hex}"
+    try:
+        library, disliked_path, keep_path = asyncio.run(seed_disliked_media_async(root))
+        api_prefix = get_settings().api_prefix.rstrip("/")
+
+        disliked_path.unlink()
+
+        response = client.post(f"{api_prefix}/libraries/{library.id}/trash-disliked")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["moved"] == 0
+        assert payload["removed_missing"] == 1
+        assert payload["skipped_missing"] == 1
+        assert payload["missing_details"]
+        missing_paths = {entry["path"] for entry in payload["missing_details"]}
+        assert str(disliked_path) in missing_paths
+        assert payload["failure_details"] == []
+
+        media_response = client.get(f"{api_prefix}/media/", params={"library_id": library.id})
+        assert media_response.status_code == 200
+        media_payload = media_response.json()
+        assert media_payload["total"] == 1
+        filenames = {item["filename"] for item in media_payload["items"]}
+        assert filenames == {keep_path.name}
+
+        repeat = client.post(f"{api_prefix}/libraries/{library.id}/trash-disliked")
+        assert repeat.status_code == 200
+        repeat_payload = repeat.json()
+        assert repeat_payload["moved"] == 0
+        assert repeat_payload["removed_missing"] == 0
+        assert repeat_payload["missing_details"] == []
+        assert repeat_payload["failure_details"] == []
     finally:
         shutil.rmtree(root, ignore_errors=True)

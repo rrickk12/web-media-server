@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import mimetypes
 import secrets
 from datetime import datetime
-import mimetypes
 from pathlib import Path
 from typing import List
+from email.utils import formatdate
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, Response
 from sqlalchemy import func, literal, or_
 from sqlmodel import Field, SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.config import get_settings
-from app.db.session import get_session
+from app.db.session import commit_with_retry, get_session
 from app.models import (
     MediaClassification,
     MediaItem,
@@ -25,9 +27,15 @@ from app.models import (
     MediaTag,
     Tag,
 )
+from app.core.shuffle import random_shuffle_key
+from app.services.media_preview import is_preview_current
+from app.services.preview_worker import request_media_preview, request_media_previews, resolve_preview_path
+from app.services.probe_worker import request_media_probe
 
 router = APIRouter(prefix="/media", tags=["media"])
 logger = logging.getLogger(__name__)
+MAX_PAGE_SIZE = 480
+ONE_DAY_SECONDS = 60 * 60 * 24
 
 
 class MediaRead(SQLModel):
@@ -97,83 +105,90 @@ class MediaUpdate(SQLModel):
     classification: MediaClassification | None = Field(default=None)
 
 
+class ShuffleRerollRequest(SQLModel):
+    """Request payload for regenerating shuffle keys."""
+
+    library_id: int | None = None
+    folders: list[str] | None = None
+    kinds: list[MediaKind] | None = None
+    preferences: list[MediaPreference] | None = None
+    classifications: list[MediaClassification] | None = None
+    tags: list[str] | None = None
+    search: str | None = None
+
+
+class ShuffleRerollResponse(SQLModel):
+    """Summary of the shuffle reroll operation."""
+
+    updated: int
+
+
 def _normalise_api_prefix(api_prefix: str) -> str:
     return api_prefix.rstrip("/")
 
 
 def _build_media_read(media: MediaItem, *, api_prefix: str) -> MediaRead:
     prefix = _normalise_api_prefix(api_prefix)
-    preview_path = f"{prefix}/media/{media.id}/file"
+    file_path = f"{prefix}/media/{media.id}/file"
+    preview_path = file_path
+    if media.kind == MediaKind.VIDEO:
+        preview_path = f"{prefix}/media/{media.id}/preview"
     return MediaRead.model_validate(
         media,
         update={
             "preview_url": preview_path,
-            "file_url": preview_path,
+            "file_url": file_path,
         },
     )
 
 
-@router.get("/", response_model=MediaPage)
-async def list_media(
-    session: AsyncSession = Depends(get_session),
-    library_id: int | None = Query(default=None, description="Filter by library id"),
-    folders: list[str] | None = Query(default=None, description="Filter by relative folder"),
-    kinds: list[MediaKind] | None = Query(default=None, description="Filter by media kinds"),
-    preferences: list[MediaPreference] | None = Query(default=None, description="Filter by preference"),
-    classifications: list[MediaClassification] | None = Query(
-        default=None,
-        description="Filter by classification",
-    ),
-    tags: list[str] | None = Query(default=None, description="Filter by tag name"),
-    search: str | None = Query(default=None, min_length=1, description="Search filename/path"),
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=48, ge=1, le=200),
-    shuffle: bool = Query(default=False, description="Randomise ordering"),
-    shuffle_seed: int | None = Query(default=None, description="Seed for shuffle ordering"),
-) -> MediaPage:
-    item_filters: list = []
+def _build_media_statements(
+    *,
+    library_id: int | None,
+    folders: list[str] | None,
+    kinds: list[MediaKind] | None,
+    preferences: list[MediaPreference] | None,
+    classifications: list[MediaClassification] | None,
+    tags: list[str] | None,
+    is_missing: bool | None,
+    search: str | None,
+):
+    filters: list = []
     if library_id is not None:
-        item_filters.append(MediaItem.library_id == library_id)
+        filters.append(MediaItem.library_id == library_id)
     if folders:
         normalised_folders = [folder.lower() for folder in folders]
-        item_filters.append(func.lower(MediaItem.relative_dir).in_(normalised_folders))
+        filters.append(func.lower(MediaItem.relative_dir).in_(normalised_folders))
     if kinds:
-        normalised_kinds = [kind.value if hasattr(kind, "value") else str(kind) for kind in kinds]
-        item_filters.append(MediaItem.kind.in_(normalised_kinds))
+        normalised_kinds = [
+            kind.value if hasattr(kind, "value") else str(kind)
+            for kind in kinds
+        ]
+        filters.append(MediaItem.kind.in_(normalised_kinds))
     if preferences:
         normalised_preferences = [
-            (pref.value if hasattr(pref, "value") else str(pref)).lower() for pref in preferences
+            (pref.value if hasattr(pref, "value") else str(pref)).lower()
+            for pref in preferences
         ]
-        item_filters.append(func.lower(MediaItem.preference).in_(normalised_preferences))
+        filters.append(func.lower(MediaItem.preference).in_(normalised_preferences))
     if classifications:
         normalised_classifications = [
             (classification.value if hasattr(classification, "value") else str(classification)).lower()
             for classification in classifications
         ]
-        item_filters.append(func.lower(MediaItem.classification).in_(normalised_classifications))
+        filters.append(func.lower(MediaItem.classification).in_(normalised_classifications))
+    if is_missing is not None:
+        filters.append(MediaItem.is_missing == is_missing)
     if search:
         term = f"%{search.lower()}%"
-        item_filters.append(
+        filters.append(
             or_(
                 func.lower(MediaItem.filename).like(term),
                 func.lower(MediaItem.path).like(term),
             )
         )
 
-    shuffle_enabled = shuffle or (shuffle_seed is not None)
-    active_seed = (
-        shuffle_seed
-        if shuffle_seed is not None
-        else (secrets.randbits(31) if shuffle_enabled else None)
-    )
-
-    page = max(page, 1)
-    page_size = min(max(page_size, 1), 200)
-    offset = (page - 1) * page_size
-
     statement = select(MediaItem)
-    count_stmt = select(func.count()).select_from(MediaItem)
-
     if tags:
         statement = (
             statement.join(MediaTag, MediaTag.media_id == MediaItem.id)
@@ -188,10 +203,56 @@ async def list_media(
             .join(Tag, Tag.id == MediaTag.tag_id)
             .where(Tag.name.in_(tags))
         )
+    else:
+        count_stmt = select(func.count()).select_from(MediaItem)
 
-    for condition in item_filters:
+    for condition in filters:
         statement = statement.where(condition)
         count_stmt = count_stmt.where(condition)
+
+    return statement, count_stmt
+
+
+@router.get("/", response_model=MediaPage)
+async def list_media(
+    session: AsyncSession = Depends(get_session),
+    library_id: int | None = Query(default=None, description="Filter by library id"),
+    folders: list[str] | None = Query(default=None, description="Filter by relative folder"),
+    kinds: list[MediaKind] | None = Query(default=None, description="Filter by media kinds"),
+    preferences: list[MediaPreference] | None = Query(default=None, description="Filter by preference"),
+    classifications: list[MediaClassification] | None = Query(
+        default=None,
+        description="Filter by classification",
+    ),
+    tags: list[str] | None = Query(default=None, description="Filter by tag name"),
+    is_missing: bool | None = Query(default=None, description="Filter by missing state"),
+    search: str | None = Query(default=None, min_length=1, description="Search filename/path"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=48, ge=1, le=MAX_PAGE_SIZE),
+    shuffle: bool = Query(default=False, description="Randomise ordering"),
+    shuffle_seed: int | None = Query(default=None, description="Seed for shuffle ordering"),
+) -> MediaPage:
+    statement, count_stmt = _build_media_statements(
+        library_id=library_id,
+        folders=folders,
+        kinds=kinds,
+        preferences=preferences,
+        classifications=classifications,
+        tags=tags,
+        is_missing=is_missing,
+        search=search,
+    )
+
+    shuffle_enabled = shuffle or (shuffle_seed is not None)
+    active_seed = (
+        shuffle_seed
+        if shuffle_seed is not None
+        else (secrets.randbits(31) if shuffle_enabled else None)
+    )
+
+    page = max(page, 1)
+    page_size = min(max(page_size, 1), MAX_PAGE_SIZE)
+    offset = (page - 1) * page_size
 
     if shuffle_enabled and active_seed is not None:
         lcg_expr = func.mod(
@@ -215,6 +276,14 @@ async def list_media(
         _build_media_read(item, api_prefix=settings.api_prefix)
         for item in raw_items
     ]
+    background_limit = max(settings.preview_background_queue_limit, 0)
+    video_ids = [
+        item.id
+        for item in raw_items
+        if item.id is not None and item.kind == MediaKind.VIDEO
+    ][:background_limit]
+    if video_ids:
+        await request_media_previews(video_ids)
 
     has_previous = page > 1 and total > 0
     has_next = offset + len(payload) < total
@@ -244,6 +313,44 @@ async def list_media(
     )
 
     return response_page
+
+
+@router.post("/shuffle/reroll", response_model=ShuffleRerollResponse)
+async def reroll_shuffle_keys(
+    payload: ShuffleRerollRequest,
+    session: AsyncSession = Depends(get_session),
+) -> ShuffleRerollResponse:
+    statement, _ = _build_media_statements(
+        library_id=payload.library_id,
+        folders=payload.folders,
+        kinds=payload.kinds,
+        preferences=payload.preferences,
+        classifications=payload.classifications,
+        tags=payload.tags,
+        is_missing=None,
+        search=payload.search,
+    )
+
+    result = await session.exec(statement)
+    items = result.unique().all()
+    if not items:
+        return ShuffleRerollResponse(updated=0)
+
+    for item in items:
+        new_key = random_shuffle_key()
+        while new_key == item.shuffle_key:
+            new_key = random_shuffle_key()
+        item.shuffle_key = new_key
+
+    await commit_with_retry(session)
+
+    logger.info(
+        "reroll_shuffle_keys: filters=%s updated=%s",
+        payload.model_dump(),
+        len(items),
+    )
+
+    return ShuffleRerollResponse(updated=len(items))
 
 
 @router.get("/facets", response_model=MediaFacets)
@@ -344,6 +451,47 @@ async def get_media_facets(
     )
 
 
+@router.get("/{media_id}/preview")
+async def get_media_preview(
+    media_id: int,
+    session: AsyncSession = Depends(get_session),
+):
+    media = await session.get(MediaItem, media_id)
+    if media is None:
+        raise HTTPException(status_code=404, detail="Media not found")
+    if media.kind != MediaKind.VIDEO:
+        raise HTTPException(status_code=404, detail="Preview not available")
+
+    source_path = Path(media.path)
+    if not source_path.exists():
+        return Response(status_code=status.HTTP_404_NOT_FOUND, headers={"Cache-Control": "no-store"})
+
+    preview_path = await resolve_preview_path(session, media)
+    if preview_path is not None and is_preview_current(source_path, preview_path):
+        return FileResponse(
+            preview_path,
+            media_type="image/jpeg",
+            headers={"Cache-Control": f"public, max-age={ONE_DAY_SECONDS}"},
+        )
+
+    await request_media_preview(media_id)
+    if preview_path is not None:
+        settings = get_settings()
+        deadline = max(settings.preview_request_wait_seconds, 0.0)
+        if deadline > 0:
+            loop = asyncio.get_running_loop()
+            end_time = loop.time() + deadline
+            while loop.time() < end_time:
+                if is_preview_current(source_path, preview_path):
+                    return FileResponse(
+                        preview_path,
+                        media_type="image/jpeg",
+                        headers={"Cache-Control": f"public, max-age={ONE_DAY_SECONDS}"},
+                    )
+                await asyncio.sleep(0.1)
+    return Response(status_code=status.HTTP_404_NOT_FOUND, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/{media_id}", response_model=MediaRead)
 async def get_media(
     media_id: int,
@@ -379,7 +527,7 @@ async def update_media(
 
     if updated:
         session.add(media)
-        await session.commit()
+        await commit_with_retry(session)
         await session.refresh(media)
 
     settings = get_settings()
@@ -392,103 +540,164 @@ async def get_media_file(
     request: Request,
     session: AsyncSession = Depends(get_session),
 ):
-    media = await session.get(MediaItem, media_id)
-    if media is None:
-        raise HTTPException(status_code=404, detail="Media not found")
+    try:
+        media = await session.get(MediaItem, media_id)
+        if media is None:
+            raise HTTPException(status_code=404, detail="Media not found")
 
-    source_path = Path(media.path)
-    logger.debug("get_media_file request", extra={
-        "media_id": media_id,
-        "path": str(source_path),
-    })
-    if not source_path.exists():
-        logger.warning("Media file missing", extra={
+        source_path = Path(media.path)
+        logger.debug("get_media_file request", extra={
             "media_id": media_id,
             "path": str(source_path),
         })
-        raise HTTPException(status_code=404, detail="Media not available")
-
-    mime_type, _ = mimetypes.guess_type(source_path.name)
-    media_type = mime_type or "application/octet-stream"
-
-    headers = {"Cache-Control": "private, max-age=0, must-revalidate", "Accept-Ranges": "bytes"}
-    file_size = source_path.stat().st_size
-
-    range_header = request.headers.get("range")
-    if range_header:
-        try:
-            range_value = range_header.strip().lower()
-            if not range_value.startswith("bytes="):
-                raise ValueError("Unsupported range unit")
-            start_str, end_str = range_value.replace("bytes=", "").split("-", 1)
-            start = int(start_str) if start_str else 0
-            end = int(end_str) if end_str else file_size - 1
-        except (ValueError, IndexError):
-            logger.warning("Invalid range header", extra={"media_id": media_id, "range": range_header})
-            raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE)
-
-        if start >= file_size or start < 0:
-            logger.warning(
-                "Requested range starts beyond file",
-                extra={"media_id": media_id, "range": range_header, "size": file_size},
-            )
-            raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE)
-
-        end = min(end, file_size - 1)
-        chunk_size = 1024 * 1024
-
-        def iter_file() -> bytes:
-            with source_path.open("rb") as file:
-                file.seek(start)
-                remaining = end - start + 1
-                while remaining > 0:
-                    read_amount = min(chunk_size, remaining)
-                    data = file.read(read_amount)
-                    if not data:
-                        break
-                    remaining -= len(data)
-                    yield data
-
-        content_length = end - start + 1
-        headers.update(
-            {
-                "Content-Range": f"bytes {start}-{end}/{file_size}",
-                "Content-Length": str(content_length),
-            }
-        )
-
-        logger.info(
-            "Streaming media file range",
-            extra={
+        if not source_path.exists():
+            if not media.is_missing:
+                media.is_missing = True
+                session.add(media)
+                await commit_with_retry(session)
+            logger.warning("Media file missing", extra={
                 "media_id": media_id,
                 "path": str(source_path),
-                "media_type": media_type,
-                "size": file_size,
-                "range": f"{start}-{end}",
-            },
+            })
+            raise HTTPException(status_code=404, detail="Media not available")
+        elif media.is_missing:
+            media.is_missing = False
+            session.add(media)
+            await commit_with_retry(session)
+
+        settings = get_settings()
+        await request_media_probe(
+            media.id,
+            priority=settings.probe_worker_priority_on_request,
+            force=False,
         )
 
-        return StreamingResponse(
-            iter_file(),
-            status_code=status.HTTP_206_PARTIAL_CONTENT,
+        mime_type, _ = mimetypes.guess_type(source_path.name)
+        media_type = mime_type or "application/octet-stream"
+
+        stat_result = source_path.stat()
+        client_ip = request.client.host if request.client else None
+        user_agent = request.headers.get("user-agent", "")
+        file_size = stat_result.st_size
+        last_modified_http = formatdate(stat_result.st_mtime, usegmt=True)
+        etag = f'W/"{file_size}-{int(stat_result.st_mtime)}"'
+
+        headers = {
+            "Cache-Control": f"public, max-age={ONE_DAY_SECONDS}",
+            "Accept-Ranges": "bytes",
+            "ETag": etag,
+            "Last-Modified": last_modified_http,
+        }
+
+        if request.headers.get("if-none-match") == etag:
+            logger.info(
+                "media 304 media_id=%s path=\"%s\" etag=%s client=%s ua=\"%s\"",
+                media_id,
+                source_path,
+                etag,
+                client_ip,
+                user_agent,
+            )
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+
+        range_header = request.headers.get("range")
+        if range_header:
+            if_range = request.headers.get("if-range")
+            if if_range and if_range != etag and if_range != last_modified_http:
+                range_header = None
+
+        if range_header:
+            try:
+                range_value = range_header.strip().lower()
+                if not range_value.startswith("bytes="):
+                    raise ValueError("Unsupported range unit")
+                start_str, end_str = range_value.replace("bytes=", "").split("-", 1)
+
+                if not start_str and end_str:
+                    # Suffix range: last N bytes.
+                    length = int(end_str)
+                    if length <= 0:
+                        raise ValueError("Invalid suffix length")
+                    start = max(file_size - length, 0)
+                    end = file_size - 1
+                else:
+                    start = int(start_str) if start_str else 0
+                    end = int(end_str) if end_str else file_size - 1
+
+                if end < start:
+                    raise ValueError("Invalid range span")
+            except (ValueError, IndexError):
+                logger.warning("Invalid range header", extra={"media_id": media_id, "range": range_header})
+                raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE)
+
+            if start >= file_size or start < 0:
+                logger.warning(
+                    "Requested range starts beyond file",
+                    extra={"media_id": media_id, "range": range_header, "size": file_size},
+                )
+                raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE)
+
+            end = min(end, file_size - 1)
+            chunk_size = 1024 * 1024
+
+            def iter_file() -> bytes:
+                with source_path.open("rb") as file:
+                    file.seek(start)
+                    remaining = end - start + 1
+                    while remaining > 0:
+                        read_amount = min(chunk_size, remaining)
+                        data = file.read(read_amount)
+                        if not data:
+                            break
+                        remaining -= len(data)
+                        yield data
+
+            content_length = end - start + 1
+            headers.update(
+                {
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Content-Length": str(content_length),
+                }
+            )
+
+            logger.info(
+                "media 206 media_id=%s path=\"%s\" media_type=%s size=%s range=%s etag=%s if_range=%s if_none_match=%s client=%s ua=\"%s\"",
+                media_id,
+                source_path,
+                media_type,
+                file_size,
+                f"{start}-{end}",
+                etag,
+                request.headers.get("if-range"),
+                request.headers.get("if-none-match"),
+                client_ip,
+                user_agent,
+            )
+
+            return StreamingResponse(
+                iter_file(),
+                status_code=status.HTTP_206_PARTIAL_CONTENT,
+                media_type=media_type,
+                headers=headers,
+            )
+
+        logger.info(
+            "media 200 media_id=%s path=\"%s\" media_type=%s size=%s etag=%s client=%s ua=\"%s\"",
+            media_id,
+            source_path,
+            media_type,
+            file_size,
+            etag,
+            client_ip,
+            user_agent,
+        )
+
+        return FileResponse(
+            source_path,
             media_type=media_type,
+            filename=media.filename,
+            content_disposition_type="inline",
             headers=headers,
         )
-
-    logger.info(
-        "Streaming media file full",
-        extra={
-            "media_id": media_id,
-            "path": str(source_path),
-            "media_type": media_type,
-            "size": file_size,
-        },
-    )
-
-    return FileResponse(
-        source_path,
-        media_type=media_type,
-        filename=media.filename,
-        content_disposition_type="inline",
-        headers=headers,
-    )
+    finally:
+        await session.close()

@@ -16,9 +16,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_DB_PATH = REPO_ROOT / ".var" / "test_backend.db"
 TEST_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-os.environ["WMS_DATABASE_URL"] = f"sqlite+aiosqlite:///{TEST_DB_PATH.as_posix()}"
-os.environ["WMS_DEBUG"] = "true"
-
 logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
 
 from app.core.config import get_settings
@@ -38,6 +35,17 @@ def cleanup_db() -> None:
 
 @pytest.fixture(name="client")
 def client_fixture() -> Generator[TestClient, None, None]:
+    previous_env = {
+        "WMS_DATABASE_URL": os.environ.get("WMS_DATABASE_URL"),
+        "WMS_DEBUG": os.environ.get("WMS_DEBUG"),
+        "WMS_PROBE_WORKER_ENABLED": os.environ.get("WMS_PROBE_WORKER_ENABLED"),
+        "WMS_PREVIEW_WORKER_ENABLED": os.environ.get("WMS_PREVIEW_WORKER_ENABLED"),
+    }
+    os.environ["WMS_DATABASE_URL"] = f"sqlite+aiosqlite:///{TEST_DB_PATH.as_posix()}"
+    os.environ["WMS_DEBUG"] = "true"
+    os.environ["WMS_PROBE_WORKER_ENABLED"] = "false"
+    os.environ["WMS_PREVIEW_WORKER_ENABLED"] = "false"
+
     cleanup_db()
     get_settings.cache_clear()
     get_engine.cache_clear()
@@ -50,6 +58,11 @@ def client_fixture() -> Generator[TestClient, None, None]:
     asyncio.run(engine.dispose())
     get_session_factory.cache_clear()
     get_engine.cache_clear()
+    for key, value in previous_env.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
     cleanup_db()
 
 
@@ -85,7 +98,7 @@ def test_scan_creates_media_items(client: TestClient, tmp_path: Path) -> None:
 
     job_id = job["id"]
     job_data = None
-    for _ in range(50):
+    for _ in range(100):
         job_response = client.get(f"/api/jobs/{job_id}")
         assert job_response.status_code == 200
         job_data = job_response.json()
@@ -102,7 +115,7 @@ def test_scan_creates_media_items(client: TestClient, tmp_path: Path) -> None:
 
     media_response = client.get("/api/media/?preference=liked")
     assert media_response.status_code == 200
-    media_items = media_response.json()
+    media_items = media_response.json()["items"]
     assert len(media_items) == 2
     assert {item["filename"] for item in media_items} == {"photo.JPG", "clip.mp4"}
     assert all(item["preference"] == "liked" for item in media_items)

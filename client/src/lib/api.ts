@@ -1,6 +1,37 @@
-import axios from "axios";
+import axios, { AxiosError, AxiosRequestConfig } from "axios";
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000/api";
+function normaliseBrowserHostname(hostname: string): string {
+  const trimmed = hostname.trim();
+  if (trimmed === "0.0.0.0" || trimmed === "::" || trimmed === "[::]") {
+    return "127.0.0.1";
+  }
+  return trimmed;
+}
+
+export function resolveApiBaseUrl(): string {
+  // Let deploys override explicitly, otherwise fall back based on how the UI is served.
+  const configured = import.meta.env.VITE_API_BASE_URL;
+  if (configured && configured.trim().length > 0) {
+    return configured;
+  }
+
+  if (typeof window === "undefined") {
+    return "http://127.0.0.1:8000/api";
+  }
+
+  const apiOrigin = new URL(window.location.origin);
+  apiOrigin.hostname = normaliseBrowserHostname(apiOrigin.hostname);
+  if (import.meta.env.DEV) {
+    // In dev mode the API still runs on 8000 even when the UI is served from another port.
+    apiOrigin.port = "8000";
+  }
+  apiOrigin.pathname = "/api";
+  apiOrigin.search = "";
+  apiOrigin.hash = "";
+  return apiOrigin.toString();
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
 
 const api = axios.create({
   baseURL: API_BASE_URL,
@@ -23,6 +54,54 @@ const api = axios.create({
     return searchParams.toString();
   },
 });
+
+const RETRYABLE_STATUS = new Set([502, 503, 504]);
+const RETRYABLE_METHODS = new Set(["get", "head"]);
+const RETRYABLE_CODES = new Set(["ECONNABORTED", "ETIMEDOUT"]);
+
+type RetryableConfig = AxiosRequestConfig & { __retry?: boolean };
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function shouldRetry(config: RetryableConfig, error: AxiosError): boolean {
+  if (config.__retry) return false;
+  const method = (config.method ?? "get").toLowerCase();
+  if (!RETRYABLE_METHODS.has(method)) return false;
+  const status = error.response?.status;
+  if (status != null && !RETRYABLE_STATUS.has(status)) return false;
+  if (error.code && !RETRYABLE_CODES.has(error.code)) return false;
+  return true;
+}
+
+function normaliseError(error: AxiosError): Error {
+  const status = error.response?.status;
+  const detail = (error.response?.data as { detail?: unknown } | undefined)?.detail;
+  if (detail) {
+    return new Error(String(detail));
+  }
+  if (status) {
+    return new Error(`Request failed with status ${status}`);
+  }
+  if (error.code) {
+    return new Error(`Network error (${error.code})`);
+  }
+  return new Error(error.message || "Network error");
+}
+
+api.interceptors.response.use(
+  (response) => response,
+  async (error: AxiosError) => {
+    const config = (error.config ?? {}) as RetryableConfig;
+    if (shouldRetry(config, error)) {
+      config.__retry = true;
+      await delay(250);
+      return api.request(config);
+    }
+    return Promise.reject(normaliseError(error));
+  },
+);
 
 export interface LibraryPath {
   id: number;
@@ -60,7 +139,61 @@ export interface LibraryUpdatePayload {
   paths?: Array<{ path: string; recursive: boolean }>;
 }
 
-export type MediaPreference = "neutral" | "liked" | "disliked";
+export interface LibraryImportPayload {
+  source_path: string;
+  move?: boolean;
+  conflict?: "rename" | "overwrite" | "skip";
+  preserve_structure?: boolean;
+  tags?: string[];
+  preference?: MediaPreference;
+  conflict_resolutions?: ConflictResolution[];
+}
+
+export interface LibraryMigratePayload {
+  destination_path: string;
+  conflict?: "rename" | "overwrite" | "skip";
+  update_library_paths?: boolean;
+  merge_destination?: boolean;
+  preference?: MediaPreference;
+  conflict_resolutions?: ConflictResolution[];
+  merge_into_existing?: boolean;
+}
+
+export interface ConflictResolution {
+  conflict_id: string;
+  action: "keep_source" | "keep_destination" | "keep_both";
+  rename_to?: string | null;
+}
+
+export interface ConflictPreviewEntry {
+  conflict_id: string;
+  source_path: string;
+  destination_path: string;
+  source_size: number | null;
+  destination_size: number | null;
+  source_modified: string | null;
+  destination_modified: string | null;
+}
+
+export interface ConflictPreviewResponse {
+  total: number;
+  returned: number;
+  conflicts: ConflictPreviewEntry[];
+}
+
+export interface LibraryImportPreviewPayload {
+  source_path: string;
+  preserve_structure?: boolean;
+  limit?: number;
+}
+
+export interface LibraryMigratePreviewPayload {
+  destination_path: string;
+  limit?: number;
+  allow_existing_root?: boolean;
+}
+
+export type MediaPreference = "neutral" | "liked" | "favorite" | "disliked";
 
 export type MediaKind = "image" | "gif" | "video" | "audio";
 
@@ -110,6 +243,7 @@ export interface MediaListParams {
   preferences?: MediaPreference[];
   classifications?: MediaClassification[];
   tags?: string[];
+  is_missing?: boolean;
   search?: string;
   page?: number;
   page_size?: number;
@@ -125,6 +259,20 @@ export interface MediaPage {
   has_next: boolean;
   has_previous: boolean;
   shuffle_seed?: number | null;
+}
+
+export interface ShuffleRerollRequest {
+  library_id?: number;
+  folders?: string[];
+  kinds?: MediaKind[];
+  preferences?: MediaPreference[];
+  classifications?: MediaClassification[];
+  tags?: string[];
+  search?: string;
+}
+
+export interface ShuffleRerollResponse {
+  updated: number;
 }
 
 export interface FacetCount {
@@ -145,6 +293,8 @@ export interface ScanRequestBody {
   tags?: string[];
   preference?: MediaPreference;
   persist_paths?: boolean;
+  apply_preference_to_existing?: boolean;
+  mark_missing?: boolean;
 }
 
 export interface TrashDislikedSummary {
@@ -155,6 +305,17 @@ export interface TrashDislikedSummary {
   skipped_already_trashed: number;
   failed: number;
   trash_directories: string[];
+  removed_missing: number;
+  missing_details: Array<{
+    media_id: number;
+    path: string;
+    reason?: string | null;
+  }>;
+  failure_details: Array<{
+    media_id: number;
+    path: string;
+    reason: string;
+  }>;
 }
 
 
@@ -163,12 +324,19 @@ export type JobStatus = "queued" | "running" | "completed" | "failed";
 
 export interface JobResultSummary {
   summary?: {
-    library_id: number;
-    discovered: number;
-    created: number;
-    updated: number;
-    skipped: number;
-    tagged: number;
+    library_id?: number;
+    discovered?: number;
+    created?: number;
+    updated?: number;
+    skipped?: number;
+    tagged?: number;
+    moved?: number;
+    copied?: number;
+    failed?: number;
+    missing?: number;
+    renamed?: number;
+    kept_destination?: number;
+    skipped?: number;
   };
 }
 
@@ -235,8 +403,61 @@ export async function triggerScan(
   return data;
 }
 
+export async function cleanMissing(
+  libraryId: number,
+  payload: { check_all?: boolean } = {},
+): Promise<Job> {
+  const { data } = await api.post<Job>(`/libraries/${libraryId}/clean-missing`, payload);
+  return data;
+}
+
+export async function importLibraryFolder(
+  libraryId: number,
+  payload: LibraryImportPayload,
+): Promise<Job> {
+  const { data } = await api.post<Job>(`/libraries/${libraryId}/import-folder`, payload);
+  return data;
+}
+
+export async function migrateLibrary(
+  libraryId: number,
+  payload: LibraryMigratePayload,
+): Promise<Job> {
+  const { data } = await api.post<Job>(`/libraries/${libraryId}/migrate`, payload);
+  return data;
+}
+
+export async function previewImportConflicts(
+  libraryId: number,
+  payload: LibraryImportPreviewPayload,
+): Promise<ConflictPreviewResponse> {
+  const { data } = await api.post<ConflictPreviewResponse>(
+    `/libraries/${libraryId}/import-preview`,
+    payload,
+  );
+  return data;
+}
+
+export async function previewMigrateConflicts(
+  libraryId: number,
+  payload: LibraryMigratePreviewPayload,
+): Promise<ConflictPreviewResponse> {
+  const { data } = await api.post<ConflictPreviewResponse>(
+    `/libraries/${libraryId}/migrate-preview`,
+    payload,
+  );
+  return data;
+}
+
 export async function trashDislikedMedia(libraryId: number): Promise<TrashDislikedSummary> {
   const { data } = await api.post<TrashDislikedSummary>(`/libraries/${libraryId}/trash-disliked`);
+  return data;
+}
+
+export async function rerollShuffleKeys(
+  payload: ShuffleRerollRequest,
+): Promise<ShuffleRerollResponse> {
+  const { data } = await api.post<ShuffleRerollResponse>("/media/shuffle/reroll", payload);
   return data;
 }
 

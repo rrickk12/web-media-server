@@ -5,6 +5,13 @@ import {
   type Library,
   type LibraryCreatePayload,
   type LibraryPath,
+  type ConflictPreviewEntry,
+  type ConflictResolution,
+  cleanMissing,
+  importLibraryFolder,
+  migrateLibrary,
+  previewImportConflicts,
+  previewMigrateConflicts,
   triggerScan,
   fetchLibraries,
   createLibrary,
@@ -21,12 +28,154 @@ function cn(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(" ");
 }
 
+function formatBytes(value: number | null | undefined): string {
+  if (value == null || Number.isNaN(value)) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let size = value;
+  let unitIndex = 0;
+  while (size >= 1024 && unitIndex < units.length - 1) {
+    size /= 1024;
+    unitIndex += 1;
+  }
+  return `${size.toFixed(size >= 10 || unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
+}
+
+function formatDate(value: string | null | undefined): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString();
+}
+
+type JobSummary = NonNullable<Job["result"]>["summary"];
+
+function buildJobSummary(summary?: JobSummary | null) {
+  if (!summary) return [];
+  const entries: Array<{ label: string; short: string; value: number | undefined | null }> = [
+    { label: "Created", short: "C", value: summary.created },
+    { label: "Updated", short: "U", value: summary.updated },
+    { label: "Tagged", short: "T", value: summary.tagged },
+    { label: "Moved", short: "Mv", value: summary.moved },
+    { label: "Copied", short: "Cp", value: summary.copied },
+    { label: "Missing", short: "Ms", value: summary.missing },
+    { label: "Renamed", short: "Rn", value: summary.renamed },
+    { label: "Kept Dest", short: "Kd", value: summary.kept_destination },
+    { label: "Skipped", short: "Sk", value: summary.skipped },
+    { label: "Failed", short: "F", value: summary.failed },
+  ];
+  return entries.filter((entry) => typeof entry.value === "number");
+}
+
 function SectionContainer({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="rounded-lg border border-neutral-800 bg-neutral-900/60 p-6">
       <h2 className="text-xl font-semibold text-neutral-100">{title}</h2>
       <div className="mt-4 space-y-4">{children}</div>
     </section>
+  );
+}
+
+type ConflictDecisionMap = Record<string, ConflictResolution>;
+
+function ConflictTable({
+  title,
+  conflicts,
+  total,
+  decisions,
+  onDecisionChange,
+}: {
+  title: string;
+  conflicts: ConflictPreviewEntry[];
+  total: number;
+  decisions: ConflictDecisionMap;
+  onDecisionChange: (entry: ConflictPreviewEntry, update: Partial<ConflictResolution>) => void;
+}) {
+  if (conflicts.length === 0) {
+    return (
+      <div className="rounded border border-neutral-800 bg-neutral-950/60 px-3 py-2 text-xs text-neutral-400">
+        {title}: no conflicts detected.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-2 rounded border border-neutral-800 bg-neutral-950/60 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-400">
+        <span>{title}</span>
+        <span>
+          Showing {conflicts.length} of {total}
+        </span>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="min-w-full text-left text-xs text-neutral-300">
+          <thead className="text-[11px] uppercase tracking-wide text-neutral-500">
+            <tr>
+              <th className="pb-2 pr-3">Source</th>
+              <th className="pb-2 pr-3">Destination</th>
+              <th className="pb-2 pr-3">Action</th>
+            </tr>
+          </thead>
+          <tbody className="space-y-2">
+            {conflicts.map((entry) => {
+              const decision =
+                decisions[entry.conflict_id] ??
+                ({
+                  conflict_id: entry.conflict_id,
+                  action: "keep_source",
+                } satisfies ConflictResolution);
+              return (
+                <tr key={entry.conflict_id} className="border-t border-neutral-900">
+                  <td className="py-2 pr-3 align-top">
+                    <div className="font-medium text-neutral-100" title={entry.source_path}>
+                      {entry.source_path}
+                    </div>
+                    <div className="text-[11px] text-neutral-500">
+                      {formatBytes(entry.source_size)} • {formatDate(entry.source_modified)}
+                    </div>
+                  </td>
+                  <td className="py-2 pr-3 align-top">
+                    <div className="font-medium text-neutral-100" title={entry.destination_path}>
+                      {entry.destination_path}
+                    </div>
+                    <div className="text-[11px] text-neutral-500">
+                      {formatBytes(entry.destination_size)} • {formatDate(entry.destination_modified)}
+                    </div>
+                  </td>
+                  <td className="py-2 pr-3 align-top">
+                    <div className="flex flex-col gap-2">
+                      <select
+                        value={decision.action}
+                        onChange={(event) =>
+                          onDecisionChange(entry, {
+                            action: event.target.value as ConflictResolution["action"],
+                            rename_to: decision.rename_to ?? null,
+                          })
+                        }
+                        className="rounded border border-neutral-700 bg-neutral-950 px-2 py-1 text-xs text-neutral-100"
+                      >
+                        <option value="keep_destination">Keep destination</option>
+                        <option value="keep_source">Replace with source</option>
+                        <option value="keep_both">Keep both (rename)</option>
+                      </select>
+                      {decision.action === "keep_both" && (
+                        <input
+                          value={decision.rename_to ?? ""}
+                          onChange={(event) =>
+                            onDecisionChange(entry, { rename_to: event.target.value })
+                          }
+                          placeholder="Optional rename (leave empty for auto)"
+                          className="rounded border border-neutral-700 bg-neutral-950 px-2 py-1 text-xs text-neutral-100"
+                        />
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
   );
 }
 
@@ -157,6 +306,25 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
   const [paths, setPaths] = useState<Array<LibraryPath>>([]);
   const [newPath, setNewPath] = useState<string>("");
   const [newRecursive, setNewRecursive] = useState<boolean>(true);
+  const [importSourcePath, setImportSourcePath] = useState<string>("");
+  const [importPreserveStructure, setImportPreserveStructure] = useState<boolean>(true);
+  const [importConflictStrategy, setImportConflictStrategy] = useState<
+    "rename" | "overwrite" | "skip"
+  >("rename");
+  const [importManualConflicts, setImportManualConflicts] = useState<boolean>(true);
+  const [importConflictPreview, setImportConflictPreview] = useState<ConflictPreviewEntry[]>([]);
+  const [importConflictTotal, setImportConflictTotal] = useState<number>(0);
+  const [importConflictDecisions, setImportConflictDecisions] = useState<ConflictDecisionMap>({});
+  const [migrateDestinationPath, setMigrateDestinationPath] = useState<string>("");
+  const [migrateConflictStrategy, setMigrateConflictStrategy] = useState<
+    "rename" | "overwrite" | "skip"
+  >("rename");
+  const [migrateMergeDestination, setMigrateMergeDestination] = useState<boolean>(true);
+  const [migrateManualConflicts, setMigrateManualConflicts] = useState<boolean>(true);
+  const [migrateMergeIntoExisting, setMigrateMergeIntoExisting] = useState<boolean>(true);
+  const [migrateConflictPreview, setMigrateConflictPreview] = useState<ConflictPreviewEntry[]>([]);
+  const [migrateConflictTotal, setMigrateConflictTotal] = useState<number>(0);
+  const [migrateConflictDecisions, setMigrateConflictDecisions] = useState<ConflictDecisionMap>({});
 
   useEffect(() => {
     setPaths(library.paths);
@@ -193,6 +361,96 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
     },
   });
 
+  const cleanMissingMutation = useMutation({
+    mutationFn: () => cleanMissing(library.id),
+    onSuccess: (job) => {
+      onScan(job);
+      queryClient.invalidateQueries({ queryKey: ["libraries"] });
+    },
+  });
+
+  const handleCleanMissing = () => {
+    const confirmed = window.confirm(
+      "This will re-check all files in the library and remove entries that are missing. It can take a while. Continue?",
+    );
+    if (!confirmed) return;
+    cleanMissingMutation.mutate({ check_all: true });
+  };
+
+  const importPreviewMutation = useMutation({
+    mutationFn: () =>
+      previewImportConflicts(library.id, {
+        source_path: importSourcePath.trim(),
+        preserve_structure: importPreserveStructure,
+        limit: 200,
+      }),
+    onSuccess: (data) => {
+      setImportConflictPreview(data.conflicts);
+      setImportConflictTotal(data.total);
+      setImportConflictDecisions(() => {
+        const next: ConflictDecisionMap = {};
+        data.conflicts.forEach((entry) => {
+          next[entry.conflict_id] = {
+            conflict_id: entry.conflict_id,
+            action: "keep_source",
+          };
+        });
+        return next;
+      });
+    },
+  });
+
+  const importMutation = useMutation({
+    mutationFn: (payload: {
+      source_path: string;
+      move: boolean;
+      conflict: "rename" | "overwrite" | "skip";
+      preserve_structure: boolean;
+      conflict_resolutions?: ConflictResolution[];
+    }) => importLibraryFolder(library.id, payload),
+    onSuccess: (job) => {
+      onScan(job);
+      queryClient.invalidateQueries({ queryKey: ["libraries"] });
+    },
+  });
+
+  const migratePreviewMutation = useMutation({
+    mutationFn: () =>
+      previewMigrateConflicts(library.id, {
+        destination_path: migrateDestinationPath.trim(),
+        limit: 200,
+        allow_existing_root: migrateMergeIntoExisting,
+      }),
+    onSuccess: (data) => {
+      setMigrateConflictPreview(data.conflicts);
+      setMigrateConflictTotal(data.total);
+      setMigrateConflictDecisions(() => {
+        const next: ConflictDecisionMap = {};
+        data.conflicts.forEach((entry) => {
+          next[entry.conflict_id] = {
+            conflict_id: entry.conflict_id,
+            action: "keep_source",
+          };
+        });
+        return next;
+      });
+    },
+  });
+
+  const migrateMutation = useMutation({
+    mutationFn: (payload: {
+      destination_path: string;
+      conflict: "rename" | "overwrite";
+      update_library_paths: boolean;
+      merge_destination: boolean;
+      conflict_resolutions?: ConflictResolution[];
+    }) => migrateLibrary(library.id, payload),
+    onSuccess: (job) => {
+      onScan(job);
+      queryClient.invalidateQueries({ queryKey: ["libraries"] });
+    },
+  });
+
   const deleteMutation = useMutation({
     mutationFn: () => deleteLibrary(library.id),
     onSuccess: () => {
@@ -209,6 +467,55 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
     setNewPath("");
     setNewRecursive(true);
   };
+
+  const handleImportDecisionChange = (
+    entry: ConflictPreviewEntry,
+    update: Partial<ConflictResolution>,
+  ) => {
+    setImportConflictDecisions((current) => {
+      const existing = current[entry.conflict_id] ?? {
+        conflict_id: entry.conflict_id,
+        action: "keep_source",
+      };
+      const next: ConflictResolution = {
+        ...existing,
+        ...update,
+        conflict_id: entry.conflict_id,
+      };
+      if (next.action !== "keep_both") {
+        next.rename_to = null;
+      }
+      return { ...current, [entry.conflict_id]: next };
+    });
+  };
+
+  const handleMigrateDecisionChange = (
+    entry: ConflictPreviewEntry,
+    update: Partial<ConflictResolution>,
+  ) => {
+    setMigrateConflictDecisions((current) => {
+      const existing = current[entry.conflict_id] ?? {
+        conflict_id: entry.conflict_id,
+        action: "keep_source",
+      };
+      const next: ConflictResolution = {
+        ...existing,
+        ...update,
+        conflict_id: entry.conflict_id,
+      };
+      if (next.action !== "keep_both") {
+        next.rename_to = null;
+      }
+      return { ...current, [entry.conflict_id]: next };
+    });
+  };
+
+  const buildConflictResolutions = (decisions: ConflictDecisionMap): ConflictResolution[] =>
+    Object.values(decisions).map((entry) => ({
+      conflict_id: entry.conflict_id,
+      action: entry.action,
+      rename_to: entry.rename_to && entry.rename_to.trim().length > 0 ? entry.rename_to.trim() : null,
+    }));
 
   return (
     <div className="rounded-lg border border-neutral-800 bg-neutral-950/70 p-4">
@@ -228,6 +535,28 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
             {scanMutation.isLoading ? "Scanning..." : "Scan"}
           </button>
           <button
+            onClick={() =>
+              scanMutation.mutate({
+                paths: library.paths.map((p) => ({ path: p.path, recursive: p.recursive })),
+                mark_missing: false,
+                apply_preference_to_existing: false,
+              })
+            }
+            className="rounded border border-blue-500/60 px-3 py-1.5 text-sm font-medium text-blue-100 hover:border-blue-400 hover:text-white"
+            disabled={scanMutation.isLoading}
+            title="Only detect new or changed files (do not mark missing)"
+          >
+            Rescan (changes only)
+          </button>
+          <button
+            onClick={handleCleanMissing}
+            className="rounded border border-amber-500/60 px-3 py-1.5 text-sm font-medium text-amber-100 hover:border-amber-400 hover:text-white"
+            disabled={cleanMissingMutation.isLoading}
+            title="Remove missing entries from the database"
+          >
+            {cleanMissingMutation.isLoading ? "Cleaning..." : "Clean missing"}
+          </button>
+          <button
             onClick={() => deleteMutation.mutate()}
             className="rounded bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-500"
             disabled={deleteMutation.isLoading}
@@ -236,6 +565,9 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
           </button>
         </div>
         {scanMutation.isError && <p className="text-xs text-red-400">Failed to start scan.</p>}
+        {cleanMissingMutation.isError && (
+          <p className="text-xs text-red-400">Failed to start clean-missing job.</p>
+        )}
         {deleteMutation.isError && <p className="text-xs text-red-400">Failed to delete library.</p>}
       </div>
 
@@ -327,6 +659,254 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
           <p className="text-sm text-red-400">Failed to update paths.</p>
         )}
       </div>
+
+      <div className="mt-6 grid gap-4 lg:grid-cols-2">
+        <div className="space-y-3 rounded border border-neutral-800 bg-neutral-900/50 p-4">
+          <div>
+            <h4 className="text-sm font-semibold text-neutral-100">Import Folder</h4>
+            <p className="text-xs text-neutral-400">
+              Move files into this library root and ingest metadata.
+            </p>
+          </div>
+          <label className="flex flex-col text-xs text-neutral-300">
+            Source path
+            <input
+              className="mt-1 rounded border border-neutral-700 bg-neutral-950 px-2 py-1.5 text-sm text-neutral-100 focus:border-neutral-500 focus:outline-none"
+              value={importSourcePath}
+              onChange={(event) => {
+                setImportSourcePath(event.target.value);
+                setImportConflictPreview([]);
+                setImportConflictTotal(0);
+                setImportConflictDecisions({});
+              }}
+              placeholder="D:/Incoming"
+            />
+          </label>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-300">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={importPreserveStructure}
+                onChange={(event) => {
+                  setImportPreserveStructure(event.target.checked);
+                  setImportConflictPreview([]);
+                  setImportConflictTotal(0);
+                  setImportConflictDecisions({});
+                }}
+              />
+              Preserve folder structure
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked disabled />
+              Move files (not copy)
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-300">
+            <label className="flex items-center gap-2">
+              Conflict strategy
+              <select
+                value={importConflictStrategy}
+                onChange={(event) =>
+                  setImportConflictStrategy(event.target.value as "rename" | "overwrite" | "skip")
+                }
+                className="rounded border border-neutral-700 bg-neutral-950 px-2 py-1 text-xs text-neutral-100"
+              >
+                <option value="rename">Rename (keep both)</option>
+                <option value="overwrite">Overwrite destination</option>
+                <option value="skip">Skip source file</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={importManualConflicts}
+                onChange={(event) => setImportManualConflicts(event.target.checked)}
+              />
+              Manual conflict table
+            </label>
+          </div>
+          {importManualConflicts && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400">
+                <button
+                  type="button"
+                  onClick={() => importPreviewMutation.mutate()}
+                  disabled={!importSourcePath.trim() || importPreviewMutation.isLoading}
+                  className={cn(
+                    "rounded border border-neutral-700 px-2 py-1 text-xs text-neutral-200 transition hover:border-neutral-500",
+                    (!importSourcePath.trim() || importPreviewMutation.isLoading) &&
+                      "cursor-not-allowed opacity-60",
+                  )}
+                >
+                  {importPreviewMutation.isLoading ? "Scanning conflicts..." : "Preview conflicts"}
+                </button>
+                {importPreviewMutation.isError && (
+                  <span className="text-red-400">Failed to load conflicts.</span>
+                )}
+                {importPreviewMutation.isSuccess && importConflictTotal === 0 && (
+                  <span>No conflicts detected yet.</span>
+                )}
+              </div>
+              {importConflictPreview.length > 0 && (
+                <ConflictTable
+                  title="Import conflicts"
+                  conflicts={importConflictPreview}
+                  total={importConflictTotal}
+                  decisions={importConflictDecisions}
+                  onDecisionChange={handleImportDecisionChange}
+                />
+              )}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() =>
+              importMutation.mutate({
+                source_path: importSourcePath.trim(),
+                move: true,
+                conflict: importConflictStrategy,
+                preserve_structure: importPreserveStructure,
+                conflict_resolutions: importManualConflicts
+                  ? buildConflictResolutions(importConflictDecisions)
+                  : undefined,
+              })
+            }
+            disabled={!importSourcePath.trim() || importMutation.isLoading}
+            className={cn(
+              "rounded bg-emerald-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-emerald-500",
+              (!importSourcePath.trim() || importMutation.isLoading) &&
+                "cursor-not-allowed opacity-60",
+            )}
+          >
+            {importMutation.isLoading ? "Importing..." : "Import folder"}
+          </button>
+          {importMutation.isError && (
+            <p className="text-xs text-red-400">Failed to start import job.</p>
+          )}
+        </div>
+
+        <div className="space-y-3 rounded border border-neutral-800 bg-neutral-900/50 p-4">
+          <div>
+            <h4 className="text-sm font-semibold text-neutral-100">Migrate Library</h4>
+            <p className="text-xs text-neutral-400">
+              Move existing library items to a new root and optionally merge destination files.
+            </p>
+          </div>
+          <label className="flex flex-col text-xs text-neutral-300">
+            Destination path
+            <input
+              className="mt-1 rounded border border-neutral-700 bg-neutral-950 px-2 py-1.5 text-sm text-neutral-100 focus:border-neutral-500 focus:outline-none"
+              value={migrateDestinationPath}
+              onChange={(event) => {
+                setMigrateDestinationPath(event.target.value);
+                setMigrateConflictPreview([]);
+                setMigrateConflictTotal(0);
+                setMigrateConflictDecisions({});
+              }}
+              placeholder="E:/Media/NewRoot"
+            />
+          </label>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-300">
+            <label className="flex items-center gap-2">
+              Conflict strategy
+              <select
+                value={migrateConflictStrategy}
+                onChange={(event) =>
+                  setMigrateConflictStrategy(event.target.value as "rename" | "overwrite" | "skip")
+                }
+                className="rounded border border-neutral-700 bg-neutral-950 px-2 py-1 text-xs text-neutral-100"
+              >
+                <option value="rename">Rename (keep both)</option>
+                <option value="overwrite">Overwrite destination</option>
+                <option value="skip">Do nothing (skip conflicts)</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={migrateMergeDestination}
+                onChange={(event) => setMigrateMergeDestination(event.target.checked)}
+              />
+              Merge destination into library
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={migrateMergeIntoExisting}
+                onChange={(event) => setMigrateMergeIntoExisting(event.target.checked)}
+              />
+              Merge into existing library if destination is owned
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={migrateManualConflicts}
+                onChange={(event) => setMigrateManualConflicts(event.target.checked)}
+              />
+              Manual conflict table
+            </label>
+          </div>
+          {migrateManualConflicts && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400">
+                <button
+                  type="button"
+                  onClick={() => migratePreviewMutation.mutate()}
+                  disabled={!migrateDestinationPath.trim() || migratePreviewMutation.isLoading}
+                  className={cn(
+                    "rounded border border-neutral-700 px-2 py-1 text-xs text-neutral-200 transition hover:border-neutral-500",
+                    (!migrateDestinationPath.trim() || migratePreviewMutation.isLoading) &&
+                      "cursor-not-allowed opacity-60",
+                  )}
+                >
+                  {migratePreviewMutation.isLoading ? "Scanning conflicts..." : "Preview conflicts"}
+                </button>
+                {migratePreviewMutation.isError && (
+                  <span className="text-red-400">Failed to load conflicts.</span>
+                )}
+                {migratePreviewMutation.isSuccess && migrateConflictTotal === 0 && (
+                  <span>No conflicts detected yet.</span>
+                )}
+              </div>
+              {migrateConflictPreview.length > 0 && (
+                <ConflictTable
+                  title="Migration conflicts"
+                  conflicts={migrateConflictPreview}
+                  total={migrateConflictTotal}
+                  decisions={migrateConflictDecisions}
+                  onDecisionChange={handleMigrateDecisionChange}
+                />
+              )}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() =>
+              migrateMutation.mutate({
+                destination_path: migrateDestinationPath.trim(),
+                conflict: migrateConflictStrategy,
+                update_library_paths: true,
+                merge_destination: migrateMergeDestination,
+                merge_into_existing: migrateMergeIntoExisting,
+                conflict_resolutions: migrateManualConflicts
+                  ? buildConflictResolutions(migrateConflictDecisions)
+                  : undefined,
+              })
+            }
+            disabled={!migrateDestinationPath.trim() || migrateMutation.isLoading}
+            className={cn(
+              "rounded bg-amber-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-amber-500",
+              (!migrateDestinationPath.trim() || migrateMutation.isLoading) &&
+                "cursor-not-allowed opacity-60",
+            )}
+          >
+            {migrateMutation.isLoading ? "Migrating..." : "Migrate library"}
+          </button>
+          {migrateMutation.isError && (
+            <p className="text-xs text-red-400">Failed to start migration job.</p>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -357,24 +937,32 @@ function ScanJobProgress({ jobId, onComplete }: ScanJobProgressProps) {
 
   const { progress, total, status } = job;
   const percentage = total > 0 ? Math.round((progress / total) * 100) : 0;
+  const progressLabel =
+    total > 0
+      ? `${progress}/${total} (${percentage}%)`
+      : progress > 0
+        ? `Discovering... ${progress} checked`
+        : "Preparing...";
 
   return (
     <div className="rounded border border-neutral-800 bg-neutral-950/60 px-4 py-3 text-sm text-neutral-200">
       <div className="flex items-center justify-between">
         <div>
-          <p className="font-medium text-neutral-100">Job #{job.id}</p>
+          <p className="font-medium text-neutral-100">
+            Job #{job.id} <span className="text-xs text-neutral-500">({job.type})</span>
+          </p>
           <p className="text-xs text-neutral-400">Status: {status}</p>
         </div>
-        <div className="text-xs text-neutral-400">
-          {total > 0 ? `${progress}/${total} (${percentage}%)` : "Preparing..."}
-        </div>
+        <div className="text-xs text-neutral-400">{progressLabel}</div>
       </div>
       {job.error && <p className="mt-2 text-xs text-red-400">{job.error}</p>}
       {job.result?.summary && (
         <div className="mt-2 grid grid-cols-3 gap-2 text-xs text-neutral-300">
-          <div>Created: {job.result.summary.created}</div>
-          <div>Updated: {job.result.summary.updated}</div>
-          <div>Tagged: {job.result.summary.tagged}</div>
+          {buildJobSummary(job.result.summary).map((entry) => (
+            <div key={entry.label}>
+              {entry.label}: {entry.value}
+            </div>
+          ))}
         </div>
       )}
     </div>
@@ -489,13 +1077,16 @@ function App() {
               >
                 <div className="flex items-center justify-between">
                   <div>
-                    <p className="font-medium text-neutral-100">Job #{job.id}</p>
+                    <p className="font-medium text-neutral-100">
+                      Job #{job.id} <span className="text-xs text-neutral-500">({job.type})</span>
+                    </p>
                     <p className="text-xs text-neutral-400">Status: {job.status}</p>
                   </div>
                   {job.result?.summary && (
                     <div className="text-xs text-neutral-400">
-                      +{job.result.summary.created} / U:{job.result.summary.updated} /
-                      T:{job.result.summary.tagged}
+                      {buildJobSummary(job.result.summary)
+                        .map((entry) => `${entry.short}:${entry.value}`)
+                        .join(" / ")}
                     </div>
                   )}
                 </div>

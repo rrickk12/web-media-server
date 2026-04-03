@@ -6,17 +6,24 @@ import asyncio
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import delete
-from sqlmodel import SQLModel, select
+from sqlmodel import Field, SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.endpoints.jobs import JobRead
 from app.db.session import get_session
 from app.models import Job, JobStatus, Library, LibraryPath, MediaItem, MediaPreference, MediaTag
-from app.services.jobs import run_scan_job
+from app.services.jobs import (
+    run_clean_missing_job,
+    run_import_job,
+    run_migration_job,
+    run_scan_job,
+)
+from app.services.library_ops import ConflictResolution as OpsConflictResolution
+from app.services.library_ops import preview_import_conflicts, preview_migrate_conflicts
 from app.services.scanner import ScanPath
 
 router = APIRouter(prefix="/libraries", tags=["libraries"])
@@ -84,6 +91,21 @@ class LibraryScanRequest(SQLModel):
     tags: List[str] | None = None
     preference: MediaPreference = MediaPreference.NEUTRAL
     persist_paths: bool = False
+    apply_preference_to_existing: bool = False
+    mark_missing: bool = True
+    defer_probe: bool | None = None
+
+
+class TrashMissingDetail(SQLModel):
+    media_id: int
+    path: str
+    reason: str | None = None
+
+
+class TrashFailureDetail(SQLModel):
+    media_id: int
+    path: str
+    reason: str
 
 
 class TrashDislikedSummary(SQLModel):
@@ -95,7 +117,67 @@ class TrashDislikedSummary(SQLModel):
     skipped_outside_library: int
     skipped_already_trashed: int
     failed: int
-    trash_directories: List[str] = []
+    trash_directories: List[str] = Field(default_factory=list)
+    removed_missing: int = 0
+    missing_details: List[TrashMissingDetail] = Field(default_factory=list)
+    failure_details: List[TrashFailureDetail] = Field(default_factory=list)
+
+
+TransferConflict = Literal["rename", "overwrite", "skip"]
+
+
+class LibraryConflictResolution(SQLModel):
+    conflict_id: str
+    action: Literal["keep_source", "keep_destination", "keep_both"]
+    rename_to: str | None = None
+
+
+class LibraryConflictEntry(SQLModel):
+    conflict_id: str
+    source_path: str
+    destination_path: str
+    source_size: int | None = None
+    destination_size: int | None = None
+    source_modified: datetime | None = None
+    destination_modified: datetime | None = None
+
+
+class LibraryConflictPreview(SQLModel):
+    total: int
+    returned: int
+    conflicts: List[LibraryConflictEntry]
+
+
+class LibraryImportPreviewRequest(SQLModel):
+    source_path: str
+    preserve_structure: bool = True
+    limit: int = 200
+
+
+class LibraryMigratePreviewRequest(SQLModel):
+    destination_path: str
+    limit: int = 200
+    allow_existing_root: bool = False
+
+
+class LibraryImportRequest(SQLModel):
+    source_path: str
+    move: bool = True
+    conflict: TransferConflict = "rename"
+    preserve_structure: bool = True
+    tags: List[str] | None = None
+    preference: MediaPreference = MediaPreference.NEUTRAL
+    conflict_resolutions: List[LibraryConflictResolution] | None = None
+
+
+class LibraryMigrateRequest(SQLModel):
+    destination_path: str
+    conflict: Literal["rename", "overwrite", "skip"] = "rename"
+    update_library_paths: bool = True
+    merge_destination: bool = True
+    preference: MediaPreference = MediaPreference.NEUTRAL
+    conflict_resolutions: List[LibraryConflictResolution] | None = None
+    merge_into_existing: bool = False
 
 
 async def _load_library(session: AsyncSession, library_id: int) -> Library | None:
@@ -224,6 +306,10 @@ async def delete_library(
     if library is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Library not found")
 
+    media_id_subquery = select(MediaItem.id).where(MediaItem.library_id == library_id)
+    await session.exec(delete(MediaTag).where(MediaTag.media_id.in_(media_id_subquery)))
+    await session.exec(delete(MediaItem).where(MediaItem.library_id == library_id))
+    await session.exec(delete(LibraryPath).where(LibraryPath.library_id == library_id))
     await session.delete(library)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -283,6 +369,9 @@ async def trash_disliked_media(
     skipped_already_trashed = 0
     failed = 0
     trash_dirs: set[str] = set()
+    missing_ids: list[int] = []
+    missing_details: list[TrashMissingDetail] = []
+    failure_details: list[TrashFailureDetail] = []
 
     def _determine_root(file_path: Path, relative_dir: str | None) -> Path | None:
         matches: list[Path] = []
@@ -325,6 +414,14 @@ async def trash_disliked_media(
         item_path = Path(item.path)
         if not item_path.exists():
             skipped_missing += 1
+            missing_ids.append(item.id)
+            missing_details.append(
+                TrashMissingDetail(
+                    media_id=item.id,
+                    path=str(item.path),
+                    reason="file missing at source",
+                )
+            )
             continue
         root = _determine_root(item_path, item.relative_dir)
         if root is None:
@@ -344,17 +441,71 @@ async def trash_disliked_media(
             await asyncio.to_thread(_move_file, item_path, destination)
         except FileNotFoundError:
             skipped_missing += 1
+            missing_ids.append(item.id)
+            missing_details.append(
+                TrashMissingDetail(
+                    media_id=item.id,
+                    path=str(item.path),
+                    reason="file disappeared during move",
+                )
+            )
             continue
-        except Exception:
+        except PermissionError:
             failed += 1
+            failure_details.append(
+                TrashFailureDetail(
+                    media_id=item.id,
+                    path=str(item.path),
+                    reason="permission denied",
+                )
+            )
+            continue
+        except OSError as exc:
+            # Re-check if file still exists; if not, treat as missing.
+            if not item_path.exists():
+                skipped_missing += 1
+                missing_ids.append(item.id)
+                missing_details.append(
+                    TrashMissingDetail(
+                        media_id=item.id,
+                        path=str(item.path),
+                        reason="file missing after move attempt",
+                    )
+                )
+                continue
+            failed += 1
+            failure_details.append(
+                TrashFailureDetail(
+                    media_id=item.id,
+                    path=str(item.path),
+                    reason=str(exc),
+                )
+            )
+            continue
+        except Exception as exc:
+            failed += 1
+            failure_details.append(
+                TrashFailureDetail(
+                    media_id=item.id,
+                    path=str(item.path),
+                    reason=str(exc),
+                )
+            )
             continue
         trash_dirs.add(trash_root.as_posix())
         moved_ids.append(item.id)
         moved_count += 1
 
-    if moved_ids:
-        await session.exec(delete(MediaTag).where(MediaTag.media_id.in_(moved_ids)))
-        await session.exec(delete(MediaItem).where(MediaItem.id.in_(moved_ids)))
+    unique_missing_ids = list(dict.fromkeys(missing_ids))
+    unique_moved_ids = list(dict.fromkeys(moved_ids))
+
+    if unique_missing_ids:
+        await session.exec(delete(MediaTag).where(MediaTag.media_id.in_(unique_missing_ids)))
+        await session.exec(delete(MediaItem).where(MediaItem.id.in_(unique_missing_ids)))
+
+    if unique_moved_ids:
+        await session.exec(delete(MediaTag).where(MediaTag.media_id.in_(unique_moved_ids)))
+        await session.exec(delete(MediaItem).where(MediaItem.id.in_(unique_moved_ids)))
     await session.commit()
 
     return TrashDislikedSummary(
@@ -365,6 +516,9 @@ async def trash_disliked_media(
         skipped_already_trashed=skipped_already_trashed,
         failed=failed,
         trash_directories=sorted(trash_dirs),
+        removed_missing=len(unique_missing_ids),
+        missing_details=missing_details,
+        failure_details=failure_details,
     )
 
 
@@ -403,6 +557,9 @@ async def trigger_scan(
                 "tags": payload.tags or [],
                 "preference": payload.preference.value,
                 "persist_paths": payload.persist_paths,
+                "apply_preference_to_existing": payload.apply_preference_to_existing,
+                "mark_missing": payload.mark_missing,
+                "defer_probe": payload.defer_probe,
             },
             default=str,
         ),
@@ -418,6 +575,214 @@ async def trigger_scan(
             requested_paths=requested_paths,
             tags=payload.tags or [],
             preference=payload.preference,
+            apply_preference_to_existing=payload.apply_preference_to_existing,
+            mark_missing=payload.mark_missing,
+            defer_probe=payload.defer_probe,
+        )
+    )
+
+    return JobRead.model_validate(job)
+
+
+@router.post("/{library_id}/clean-missing", response_model=JobRead, status_code=status.HTTP_202_ACCEPTED)
+async def trigger_clean_missing(
+    library_id: int,
+    payload: dict | None = None,
+    session: AsyncSession = Depends(get_session),
+) -> JobRead:
+    library = await _load_library(session, library_id)
+    if library is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Library not found")
+
+    check_all = bool(payload.get("check_all")) if isinstance(payload, dict) else False
+
+    job = Job(
+        type="clean_missing",
+        status=JobStatus.QUEUED,
+        progress=0,
+        total=0,
+        payload_json=json.dumps({"library_id": library_id, "check_all": check_all}, default=str),
+    )
+    session.add(job)
+    await session.commit()
+    await session.refresh(job)
+
+    asyncio.create_task(
+        run_clean_missing_job(
+            job_id=job.id,
+            library_id=library.id,
+            check_all=check_all,
+        )
+    )
+
+    return JobRead.model_validate(job)
+
+
+@router.post("/{library_id}/import-preview", response_model=LibraryConflictPreview)
+async def preview_import(
+    library_id: int,
+    payload: LibraryImportPreviewRequest,
+    session: AsyncSession = Depends(get_session),
+) -> LibraryConflictPreview:
+    library = await _load_library(session, library_id)
+    if library is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Library not found")
+    if not library.root_path:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Library root_path is required for preview")
+
+    try:
+        total, conflicts = await preview_import_conflicts(
+            library=library,
+            source_path=Path(payload.source_path),
+            preserve_structure=payload.preserve_structure,
+            limit=payload.limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return LibraryConflictPreview(
+        total=total,
+        returned=len(conflicts),
+        conflicts=[
+            LibraryConflictEntry(
+                conflict_id=entry.conflict_id,
+                source_path=entry.source_path,
+                destination_path=entry.destination_path,
+                source_size=entry.source_size,
+                destination_size=entry.destination_size,
+                source_modified=entry.source_modified,
+                destination_modified=entry.destination_modified,
+            )
+            for entry in conflicts
+        ],
+    )
+
+
+@router.post("/{library_id}/migrate-preview", response_model=LibraryConflictPreview)
+async def preview_migrate(
+    library_id: int,
+    payload: LibraryMigratePreviewRequest,
+    session: AsyncSession = Depends(get_session),
+) -> LibraryConflictPreview:
+    library = await _load_library(session, library_id)
+    if library is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Library not found")
+
+    try:
+        total, conflicts = await preview_migrate_conflicts(
+            session,
+            library=library,
+            destination_root=Path(payload.destination_path),
+            limit=payload.limit,
+            allow_existing_root=payload.allow_existing_root,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return LibraryConflictPreview(
+        total=total,
+        returned=len(conflicts),
+        conflicts=[
+            LibraryConflictEntry(
+                conflict_id=entry.conflict_id,
+                source_path=entry.source_path,
+                destination_path=entry.destination_path,
+                source_size=entry.source_size,
+                destination_size=entry.destination_size,
+                source_modified=entry.source_modified,
+                destination_modified=entry.destination_modified,
+            )
+            for entry in conflicts
+        ],
+    )
+
+
+@router.post("/{library_id}/import-folder", response_model=JobRead, status_code=status.HTTP_202_ACCEPTED)
+async def import_folder(
+    library_id: int,
+    payload: LibraryImportRequest,
+    session: AsyncSession = Depends(get_session),
+) -> JobRead:
+    library = await _load_library(session, library_id)
+    if library is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Library not found")
+    if not library.root_path:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Library root_path is required for import")
+
+    job = Job(
+        type="import",
+        status=JobStatus.QUEUED,
+        progress=0,
+        total=0,
+        payload_json=json.dumps(payload.model_dump(), default=str),
+    )
+    session.add(job)
+    await session.commit()
+    await session.refresh(job)
+
+    asyncio.create_task(
+        run_import_job(
+            job_id=job.id,
+            library_id=library.id,
+            source_path=Path(payload.source_path),
+            move=payload.move,
+            conflict=payload.conflict,
+            preserve_structure=payload.preserve_structure,
+            tags=payload.tags or [],
+            preference=payload.preference,
+            conflict_resolutions=[
+                OpsConflictResolution(
+                    conflict_id=resolution.conflict_id,
+                    action=resolution.action,
+                    rename_to=resolution.rename_to,
+                )
+                for resolution in (payload.conflict_resolutions or [])
+            ]
+            or None,
+        )
+    )
+
+    return JobRead.model_validate(job)
+
+
+@router.post("/{library_id}/migrate", response_model=JobRead, status_code=status.HTTP_202_ACCEPTED)
+async def migrate_library(
+    library_id: int,
+    payload: LibraryMigrateRequest,
+    session: AsyncSession = Depends(get_session),
+) -> JobRead:
+    library = await _load_library(session, library_id)
+    if library is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Library not found")
+
+    job = Job(
+        type="migrate",
+        status=JobStatus.QUEUED,
+        progress=0,
+        total=0,
+        payload_json=json.dumps(payload.model_dump(), default=str),
+    )
+    session.add(job)
+    await session.commit()
+    await session.refresh(job)
+
+    asyncio.create_task(
+        run_migration_job(
+            job_id=job.id,
+            library_id=library.id,
+            destination_root=Path(payload.destination_path),
+            conflict=payload.conflict,
+            update_library_paths=payload.update_library_paths,
+            merge_destination=payload.merge_destination,
+            preference=payload.preference,
+            conflict_resolutions=[
+                OpsConflictResolution(
+                    conflict_id=resolution.conflict_id,
+                    action=resolution.action,
+                    rename_to=resolution.rename_to,
+                )
+                for resolution in (payload.conflict_resolutions or [])
+            ]
+            or None,
+            merge_into_existing=payload.merge_into_existing,
         )
     )
 
