@@ -86,6 +86,9 @@ async def process_media_probe(media_id: int, *, assume_claimed: bool = False) ->
             media.is_missing = True
             media.probe_status = MediaProbeStatus.FAILED
             media.probe_error = "missing"
+            media.redownload_requested = True
+            media.redownload_reason = "probe failed: source file missing"
+            media.redownload_requested_at = datetime.utcnow()
             session.add(media)
             await session.commit()
             return
@@ -96,6 +99,9 @@ async def process_media_probe(media_id: int, *, assume_claimed: bool = False) ->
             logger.warning("probe failed for media_id=%s error=%s", media_id, exc)
             media.probe_status = MediaProbeStatus.FAILED
             media.probe_error = str(exc)
+            media.redownload_requested = True
+            media.redownload_reason = f"probe failed: {exc}"[:512]
+            media.redownload_requested_at = datetime.utcnow()
             session.add(media)
             await session.commit()
         finally:

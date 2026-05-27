@@ -13,16 +13,25 @@ import {
   type MediaPage,
   type MediaPreference,
   type MediaUpdatePayload,
+  type TagSummary,
   type TrashDislikedSummary,
   type ShuffleRerollRequest,
   type ShuffleRerollResponse,
   API_BASE_URL,
+  clearMediaRedownload,
+  fetchTags,
   fetchMedia,
   fetchMediaFacets,
+  flagMediaForRedownload,
   trashDislikedMedia,
+  toggleMediaTag,
   updateMedia,
   rerollShuffleKeys,
 } from "../../lib/api";
+import {
+  type ModalShortcutBinding,
+  type TagShortcutBinding,
+} from "../../lib/shortcuts";
 
 const SHUFFLE_ENABLED_KEY = "gallery.shuffle.enabled";
 const SHUFFLE_SEED_KEY = "gallery.shuffle.seed";
@@ -40,6 +49,15 @@ const NEXT_PAGE_PREFETCH_DELAY_MS = 750;
 const FACETS_STALE_TIME_MS = 5 * 60 * 1000;
 const VIDEO_PREVIEW_RETRY_DELAY_MS = 8000;
 const VIDEO_PREVIEW_MAX_RETRIES = 1;
+
+const SORT_OPTIONS = [
+  { value: "created_at:desc", label: "Newest first" },
+  { value: "created_at:asc", label: "Oldest first" },
+  { value: "filename:asc", label: "Name A-Z" },
+  { value: "filename:desc", label: "Name Z-A" },
+  { value: "size_bytes:desc", label: "Largest first" },
+  { value: "size_bytes:asc", label: "Smallest first" },
+] as const;
 
 function formatDurationSeconds(durationMs: number | null | undefined): string | null {
   if (durationMs == null || durationMs <= 0) return null;
@@ -228,6 +246,13 @@ function matchesGalleryFilters(item: MediaItem, params: MediaListParams): boolea
   ) {
     return false;
   }
+  if (params.tags?.length) {
+    const itemTags = new Set(item.tags.map((value) => value.toLowerCase()));
+    const matchesAnyTag = params.tags.some((value) => itemTags.has(value.toLowerCase()));
+    if (!matchesAnyTag) {
+      return false;
+    }
+  }
   if (typeof params.is_missing === "boolean" && item.is_missing !== params.is_missing) {
     return false;
   }
@@ -287,6 +312,40 @@ function findMediaItem(
   return null;
 }
 
+function updateTagFacetCounts(
+  facets: FacetCount[],
+  previousTags: string[],
+  nextTags: string[],
+): FacetCount[] {
+  const previous = new Set(previousTags);
+  const next = new Set(nextTags);
+  if (
+    previous.size === next.size &&
+    Array.from(previous).every((value) => next.has(value))
+  ) {
+    return facets;
+  }
+
+  const counts = new Map(facets.map((facet) => [facet.value, facet.count]));
+  for (const tag of previous) {
+    if (next.has(tag)) continue;
+    const count = counts.get(tag) ?? 0;
+    if (count <= 1) {
+      counts.delete(tag);
+    } else {
+      counts.set(tag, count - 1);
+    }
+  }
+  for (const tag of next) {
+    if (previous.has(tag)) continue;
+    counts.set(tag, (counts.get(tag) ?? 0) + 1);
+  }
+
+  return Array.from(counts.entries())
+    .map(([value, count]) => ({ value, count }))
+    .sort((left, right) => right.count - left.count || left.value.localeCompare(right.value));
+}
+
 function updateFacetCounts(
   facets: FacetCount[],
   previousValue: string,
@@ -335,10 +394,16 @@ function updateMediaFacets(
     previousItem.classification,
     nextItem.classification,
   );
+  const tags = updateTagFacetCounts(
+    facets.tags,
+    previousItem.tags,
+    nextItem.tags,
+  );
 
   if (
     preferences === facets.preferences &&
-    classifications === facets.classifications
+    classifications === facets.classifications &&
+    tags === facets.tags
   ) {
     return facets;
   }
@@ -347,6 +412,7 @@ function updateMediaFacets(
     ...facets,
     preferences,
     classifications,
+    tags,
   };
 }
 
@@ -520,6 +586,11 @@ function MediaCard({ media, onSelect, onDebug }: MediaCardProps) {
       {item.is_missing && (
         <span className="absolute left-2 top-2 z-10 rounded bg-rose-500/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-rose-100">
           Missing
+        </span>
+      )}
+      {item.redownload_requested && (
+        <span className="absolute right-2 top-2 z-10 rounded bg-amber-500/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-50">
+          Retry
         </span>
       )}
       {previewContent ?? (
@@ -724,6 +795,8 @@ interface GalleryToolbarProps {
   onSearchChange: (value: string) => void;
   shuffleEnabled: boolean;
   onShuffleToggle: () => void;
+  sortValue: string;
+  onSortChange: (value: string) => void;
   page: number;
   totalPages: number;
   totalItems: number;
@@ -740,6 +813,8 @@ function GalleryToolbar({
   onSearchChange,
   shuffleEnabled,
   onShuffleToggle,
+  sortValue,
+  onSortChange,
   page,
   totalPages,
   totalItems,
@@ -782,6 +857,22 @@ function GalleryToolbar({
         >
           Shuffle {shuffleEnabled ? "on" : "off"}
         </button>
+
+        <div className="flex items-center gap-2 text-xs text-neutral-400">
+          <label htmlFor="gallery-sort">Sort</label>
+          <select
+            id="gallery-sort"
+            value={sortValue}
+            onChange={(event) => onSortChange(event.target.value)}
+            className="rounded border border-neutral-700 bg-neutral-950 px-2 py-1 text-neutral-100"
+          >
+            {SORT_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </div>
 
         <div className="flex items-center gap-2 text-xs text-neutral-400">
           <label htmlFor="gallery-page-size">Page size</label>
@@ -845,16 +936,39 @@ function GalleryToolbar({
 
 interface MediaModalProps {
   items: EnrichedMedia[];
+  availableTags: TagSummary[];
+  tagShortcuts: TagShortcutBinding[];
+  modalShortcuts: ModalShortcutBinding[];
   initialIndex: number;
   onClose: () => void;
   onNavigate: (direction: "next" | "prev") => void;
   onSetPreference: (mediaId: number, preference: MediaPreference) => void;
+  onToggleTag: (mediaId: number, tagName: string) => void;
+  onSetRedownload: (mediaId: number, requested: boolean, reason?: string) => void;
   onToggleShuffle: () => void;
   isPreferenceUpdating: boolean;
+  isTagUpdating: boolean;
+  isRedownloadUpdating: boolean;
   onDebug?: (event: string, payload?: unknown) => void;
 }
 
-function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference, onToggleShuffle, isPreferenceUpdating, onDebug }: MediaModalProps) {
+function MediaModal({
+  items,
+  availableTags,
+  tagShortcuts,
+  modalShortcuts,
+  initialIndex,
+  onClose,
+  onNavigate,
+  onSetPreference,
+  onToggleTag,
+  onSetRedownload,
+  onToggleShuffle,
+  isPreferenceUpdating,
+  isTagUpdating,
+  isRedownloadUpdating,
+  onDebug,
+}: MediaModalProps) {
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
   const currentIndexRef = useRef(initialIndex);
   const [autoAdvance, setAutoAdvance] = useState<boolean>(() => {
@@ -890,6 +1004,8 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
   const dislikedPreference: MediaPreference = "disliked";
   const neutralPreference: MediaPreference = "neutral";
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [tagDraft, setTagDraft] = useState("");
+  const [redownloadReason, setRedownloadReason] = useState("");
 
   useEffect(() => {
     currentIndexRef.current = initialIndex;
@@ -917,6 +1033,15 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
     preference.slice(0, 1).toUpperCase() + preference.slice(1).replace(/_/g, " ");
   const hasNext = currentIndex < items.length - 1;
   const hasPrev = currentIndex > 0;
+  const currentTags = useMemo(() => item?.tags ?? [], [item?.tags]);
+  const sortedShortcutBindings = useMemo(
+    () => [...tagShortcuts].sort((left, right) => left.key.localeCompare(right.key)),
+    [tagShortcuts],
+  );
+  const modalShortcutBindings = useMemo(
+    () => new Map(modalShortcuts.map((binding) => [binding.key, binding])),
+    [modalShortcuts],
+  );
 
   useEffect(() => {
     document.body.style.overflow = "hidden";
@@ -1009,6 +1134,84 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
     [item?.kind],
   );
 
+  const seekByRemainingVideoPercent = useCallback(
+    (percent: number) => {
+      if (item?.kind !== "video") return;
+      const node = mediaRef.current;
+      if (!node) return;
+      const duration = node.duration;
+      if (!Number.isFinite(duration) || duration <= 0) return;
+      const remaining = Math.max(duration - node.currentTime, 0);
+      const nextTime = Math.min(Math.max(node.currentTime + remaining * percent, 0), duration);
+      if (Number.isFinite(nextTime)) {
+        node.currentTime = nextTime;
+      }
+    },
+    [item?.kind],
+  );
+
+  const executeModalShortcut = useCallback(
+    (binding: ModalShortcutBinding) => {
+      switch (binding.action) {
+        case "navigate_next":
+          navigate("next");
+          return;
+        case "navigate_prev":
+          navigate("prev");
+          return;
+        case "toggle_shuffle":
+          onToggleShuffle();
+          return;
+        case "toggle_mute":
+          setMuted((value) => !value);
+          return;
+        case "toggle_auto_advance":
+          setAutoAdvance((value) => !value);
+          return;
+        case "toggle_fullscreen":
+          void toggleFullscreen();
+          return;
+        case "set_preference_liked":
+          if (item) {
+            onSetPreference(item.id, likedPreference);
+          }
+          return;
+        case "set_preference_favorite":
+          if (item) {
+            onSetPreference(item.id, favoritePreference);
+          }
+          return;
+        case "set_preference_disliked":
+          if (item) {
+            onSetPreference(item.id, dislikedPreference);
+          }
+          return;
+        case "seek_seconds":
+          seekBySeconds(binding.amount ?? 0);
+          return;
+        case "seek_total_percent":
+          seekByVideoPercent((binding.amount ?? 0) / 100);
+          return;
+        case "seek_remaining_percent":
+          seekByRemainingVideoPercent((binding.amount ?? 0) / 100);
+          return;
+      }
+    },
+    [
+      dislikedPreference,
+      favoritePreference,
+      item,
+      likedPreference,
+      navigate,
+      onSetPreference,
+      onToggleShuffle,
+      seekByRemainingVideoPercent,
+      seekBySeconds,
+      seekByVideoPercent,
+      toggleFullscreen,
+    ],
+  );
+
   useEffect(() => {
     if (typeof document === "undefined") return;
 
@@ -1049,6 +1252,15 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+
       const key = event.key;
       const lower = key.toLowerCase();
 
@@ -1082,63 +1294,9 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
         return;
       }
 
-      if (lower === "n") {
-        event.preventDefault();
-        onToggleShuffle();
-        return;
-      }
-
-      if (lower === "m") {
-        event.preventDefault();
-        setMuted((value) => !value);
-        return;
-      }
-
-      if (lower === "s") {
-        event.preventDefault();
-        seekByVideoPercent(0.2);
-        return;
-      }
-
-      if (lower === "w") {
-        event.preventDefault();
-        seekBySeconds(5);
-        return;
-      }
-
-      if (lower === "a") {
-        event.preventDefault();
-        seekByVideoPercent(-0.2);
-        return;
-      }
-
-      if (lower === "q") {
-        event.preventDefault();
-        seekBySeconds(-5);
-        return;
-      }
-
       if (event.shiftKey && lower === "f") {
         event.preventDefault();
         toggleFullscreen();
-        return;
-      }
-
-      if (lower === "c" && item) {
-        event.preventDefault();
-        onSetPreference(item.id, likedPreference);
-        return;
-      }
-
-      if (lower === "f" && item) {
-        event.preventDefault();
-        onSetPreference(item.id, favoritePreference);
-        return;
-      }
-
-      if (lower === "d" && item) {
-        event.preventDefault();
-        onSetPreference(item.id, dislikedPreference);
         return;
       }
 
@@ -1146,6 +1304,21 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
         event.preventDefault();
         setAutoAdvance((value) => !value);
         return;
+      }
+
+      const modalBinding = modalShortcutBindings.get(lower);
+      if (modalBinding) {
+        event.preventDefault();
+        executeModalShortcut(modalBinding);
+        return;
+      }
+
+      if (item) {
+        const binding = tagShortcuts.find((entry) => entry.key === lower);
+        if (binding) {
+          event.preventDefault();
+          onToggleTag(item.id, binding.tag_name);
+        }
       }
     };
 
@@ -1158,10 +1331,10 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
     likedPreference,
     navigate,
     onClose,
-    onSetPreference,
-    onToggleShuffle,
-    seekBySeconds,
-    seekByVideoPercent,
+    executeModalShortcut,
+    modalShortcutBindings,
+    onToggleTag,
+    tagShortcuts,
     toggleFullscreen,
   ]);
 
@@ -1274,6 +1447,11 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
   useEffect(() => {
     setMediaError(null);
   }, [currentIndex]);
+
+  useEffect(() => {
+    setTagDraft("");
+    setRedownloadReason(item?.redownload_reason ?? "");
+  }, [item?.id, item?.redownload_reason]);
 
   useEffect(() => {
     onDebug?.("MediaModal current item", {
@@ -1427,6 +1605,85 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
               {item.width && item.height && <span>Resolution: {item.width}×{item.height}</span>}
             </div>
           )}
+          {showDetailPanels && (
+            <div className="space-y-3 rounded-lg border border-neutral-800 bg-neutral-950/40 p-3 text-xs text-neutral-300">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-neutral-100">Tags</span>
+                {sortedShortcutBindings.length > 0 && (
+                  <span className="text-neutral-500">
+                    Shortcuts: {sortedShortcutBindings.map((entry) => `${entry.key.toUpperCase()}=${entry.tag_name}`).join(", ")}
+                  </span>
+                )}
+              </div>
+              {currentTags.length > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  {currentTags.map((tag) => (
+                    <button
+                      key={`current-tag-${tag}`}
+                      type="button"
+                      onClick={() => onToggleTag(item.id, tag)}
+                      disabled={isTagUpdating}
+                      className="rounded-full border border-emerald-500/50 bg-emerald-500/10 px-3 py-1 text-[11px] text-emerald-100 transition hover:border-emerald-400 disabled:opacity-50"
+                    >
+                      {tag} ×
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-neutral-500">No tags on this item yet.</p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                {availableTags.map((tag) => {
+                  const active = currentTags.includes(tag.name);
+                  return (
+                    <button
+                      key={`available-tag-${tag.id}`}
+                      type="button"
+                      onClick={() => onToggleTag(item.id, tag.name)}
+                      disabled={isTagUpdating}
+                      className={`rounded-full border px-3 py-1 text-[11px] transition ${
+                        active
+                          ? "border-emerald-400 bg-emerald-500/20 text-emerald-100"
+                          : "border-neutral-700 text-neutral-300 hover:border-neutral-500 hover:text-neutral-100"
+                      } disabled:opacity-50`}
+                    >
+                      {tag.name}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="flex min-w-[220px] flex-1 flex-col text-xs text-neutral-300">
+                  Quick tag toggle
+                  <input
+                    value={tagDraft}
+                    onChange={(event) => setTagDraft(event.target.value)}
+                    list="gallery-tag-options"
+                    className="mt-1 rounded border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 focus:border-neutral-500 focus:outline-none"
+                    placeholder="Type an existing or new tag"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const value = tagDraft.trim();
+                    if (!value) return;
+                    onToggleTag(item.id, value);
+                    setTagDraft("");
+                  }}
+                  disabled={!tagDraft.trim() || isTagUpdating}
+                  className="rounded border border-sky-600/60 px-3 py-2 text-xs text-sky-100 transition hover:border-sky-500 hover:text-white disabled:opacity-50"
+                >
+                  Toggle tag
+                </button>
+                <datalist id="gallery-tag-options">
+                  {availableTags.map((tag) => (
+                    <option key={`option-${tag.id}`} value={tag.name} />
+                  ))}
+                </datalist>
+              </div>
+            </div>
+          )}
         </div>
         <div className={controlSectionClass}>
           <div className="flex gap-2">
@@ -1577,6 +1834,35 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
           Neutral
         </button>
       </div>
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="flex min-w-[240px] flex-1 flex-col text-xs text-neutral-300">
+              Re-download reason
+              <input
+                value={redownloadReason}
+                onChange={(event) => setRedownloadReason(event.target.value)}
+                className="mt-1 rounded border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 focus:border-neutral-500 focus:outline-none"
+                placeholder="Why should this be retried?"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() =>
+                onSetRedownload(
+                  item.id,
+                  !item.redownload_requested,
+                  redownloadReason.trim(),
+                )
+              }
+              disabled={isRedownloadUpdating}
+              className={`rounded border px-3 py-2 text-xs transition ${
+                item.redownload_requested
+                  ? "border-amber-400 bg-amber-500/20 text-amber-100"
+                  : "border-neutral-700 text-neutral-200 hover:border-amber-400 hover:text-amber-100"
+              } ${isRedownloadUpdating ? "opacity-60" : ""}`}
+            >
+              {item.redownload_requested ? "Clear re-download flag" : "Flag for re-download"}
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -1585,9 +1871,11 @@ function MediaModal({ items, initialIndex, onClose, onNavigate, onSetPreference,
 
 interface GallerySectionProps {
   libraries: Library[];
+  tagShortcuts: TagShortcutBinding[];
+  modalShortcuts: ModalShortcutBinding[];
 }
 
-export function GallerySection({ libraries }: GallerySectionProps) {
+export function GallerySection({ libraries, tagShortcuts, modalShortcuts }: GallerySectionProps) {
   const queryClient = useQueryClient();
   const apiBaseUrl = API_BASE_URL;
 
@@ -1604,6 +1892,8 @@ export function GallerySection({ libraries }: GallerySectionProps) {
 
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
+  const [sortBy, setSortBy] = useState<MediaListParams["sort_by"]>("created_at");
+  const [sortDirection, setSortDirection] = useState<MediaListParams["sort_direction"]>("desc");
 
   const [shuffleEnabled, setShuffleEnabled] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
@@ -1676,6 +1966,8 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     const params: Record<string, unknown> = {
       page,
       page_size: pageSize,
+      sort_by: sortBy,
+      sort_direction: sortDirection,
     };
     if (libraryIdParam != null) params.library_id = libraryIdParam;
     if (folderFilters.length) params.folders = folderFilters;
@@ -1702,6 +1994,8 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     tagFilters,
     missingFilter,
     debouncedSearch,
+    sortBy,
+    sortDirection,
     shuffleEnabled,
     shuffleSeed,
   ]);
@@ -1733,10 +2027,17 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     queryFn: () => fetchMedia(queryParams),
     keepPreviousData: true,
   });
+  const tagsQuery = useQuery({
+    queryKey: ["tags"],
+    queryFn: () => fetchTags(),
+    staleTime: FACETS_STALE_TIME_MS,
+  });
 
   const mediaPage = mediaQuery.data;
   const mediaItems = useMemo(() => mediaPage?.items ?? [], [mediaPage]);
   const [pendingPreferenceIds, setPendingPreferenceIds] = useState<Set<number>>(new Set());
+  const [pendingTagIds, setPendingTagIds] = useState<Set<number>>(new Set());
+  const [pendingRedownloadIds, setPendingRedownloadIds] = useState<Set<number>>(new Set());
   const debugEnabled = useMemo(() => isGalleryDebugEnabled(), []);
   const [debugMessages, setDebugMessages] = useState<string[]>([]);
 
@@ -1880,6 +2181,8 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     tagFilters,
     missingFilter,
     debouncedSearch,
+    sortBy,
+    sortDirection,
     shuffleEnabled,
     pageSize,
   ]);
@@ -1910,6 +2213,18 @@ export function GallerySection({ libraries }: GallerySectionProps) {
       ? { name: error.name, message: error.message, stack: error.stack }
       : { error: String(error) });
   }, [facetsQuery.error, logDebug]);
+
+  useEffect(() => {
+    if (!tagsQuery.data) return;
+    const availableTags = new Set(tagsQuery.data.map((tag) => tag.name));
+    setSelectedTags((current) => {
+      const next = new Set(Array.from(current).filter((tag) => availableTags.has(tag)));
+      if (next.size === current.size) {
+        return current;
+      }
+      return next;
+    });
+  }, [tagsQuery.data]);
 
   const [activeModalIndex, setActiveModalIndex] = useState<number | null>(null);
   const activeMedia = activeModalIndex != null ? enrichedItems[activeModalIndex] ?? null : null;
@@ -2004,6 +2319,47 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     },
   });
 
+  const applyUpdatedMediaItem = useCallback(
+    (updated: MediaItem, request?: unknown) => {
+      const cachedPages = queryClient.getQueriesData<MediaPage>({
+        queryKey: ["media", "gallery"],
+      });
+      const previousItem = findMediaItem(cachedPages, updated.id);
+
+      for (const [galleryQueryKey, page] of cachedPages) {
+        queryClient.setQueryData<MediaPage>(
+          galleryQueryKey,
+          updateMediaPageForQuery(page, galleryQueryKey, updated.id, () => updated),
+        );
+      }
+
+      if (previousItem) {
+        const cachedFacets = queryClient.getQueriesData<MediaFacets>({
+          queryKey: ["media", "facets"],
+        });
+        for (const [facetQueryKey, facets] of cachedFacets) {
+          if (!queryMatchesFacetLibrary(facetQueryKey, updated.library_id)) {
+            continue;
+          }
+          queryClient.setQueryData<MediaFacets>(
+            facetQueryKey,
+            updateMediaFacets(facets, previousItem, updated),
+          );
+        }
+      }
+
+      queryClient.invalidateQueries({ queryKey: ["tags"] });
+      queryClient.invalidateQueries({ queryKey: ["admin", "queue-status"] });
+      logDebug("Media item cache updated", {
+        id: updated.id,
+        request,
+        tags: updated.tags,
+        redownload_requested: updated.redownload_requested,
+      });
+    },
+    [logDebug, queryClient],
+  );
+
   const trashDislikedMutation = useMutation<TrashDislikedSummary, unknown, number>({
     mutationFn: (targetLibraryId) => trashDislikedMedia(targetLibraryId),
     onMutate: (libraryId) => {
@@ -2085,15 +2441,7 @@ export function GallerySection({ libraries }: GallerySectionProps) {
         preference: updated.preference,
         request: variables,
       });
-      const cachedPages = queryClient.getQueriesData<MediaPage>({
-        queryKey: ["media", "gallery"],
-      });
-      for (const [galleryQueryKey, page] of cachedPages) {
-        queryClient.setQueryData<MediaPage>(
-          galleryQueryKey,
-          updateMediaPageForQuery(page, galleryQueryKey, variables.mediaId, () => updated),
-        );
-      }
+      applyUpdatedMediaItem(updated, variables);
     },
     onError: (error, variables, context) => {
       for (const [cachedQueryKey, page] of context?.previousPages ?? []) {
@@ -2109,6 +2457,32 @@ export function GallerySection({ libraries }: GallerySectionProps) {
             ? { name: error.name, message: error.message, stack: error.stack }
             : String(error),
       });
+    },
+  });
+
+  const toggleMediaTagMutation = useMutation({
+    mutationFn: ({ mediaId, tagName }: { mediaId: number; tagName: string }) =>
+      toggleMediaTag(mediaId, { name: tagName }),
+    onSuccess: (updated, variables) => {
+      applyUpdatedMediaItem(updated, variables);
+    },
+  });
+
+  const redownloadMutation = useMutation({
+    mutationFn: ({
+      mediaId,
+      requested,
+      reason,
+    }: {
+      mediaId: number;
+      requested: boolean;
+      reason?: string;
+    }) =>
+      requested
+        ? flagMediaForRedownload(mediaId, { reason })
+        : clearMediaRedownload(mediaId),
+    onSuccess: (updated, variables) => {
+      applyUpdatedMediaItem(updated, variables);
     },
   });
 
@@ -2142,6 +2516,54 @@ export function GallerySection({ libraries }: GallerySectionProps) {
     logDebug("Pending preference updates", Array.from(pendingPreferenceIds));
   }, [logDebug, pendingPreferenceIds]);
 
+  const handleToggleTag = useCallback(
+    (mediaId: number, tagName: string) => {
+      const normalisedTag = tagName.trim();
+      if (!normalisedTag) return;
+      setPendingTagIds((current) => {
+        const next = new Set(current);
+        next.add(mediaId);
+        return next;
+      });
+      toggleMediaTagMutation.mutate(
+        { mediaId, tagName: normalisedTag },
+        {
+          onSettled: () => {
+            setPendingTagIds((current) => {
+              const next = new Set(current);
+              next.delete(mediaId);
+              return next;
+            });
+          },
+        },
+      );
+    },
+    [toggleMediaTagMutation],
+  );
+
+  const handleSetRedownload = useCallback(
+    (mediaId: number, requested: boolean, reason?: string) => {
+      setPendingRedownloadIds((current) => {
+        const next = new Set(current);
+        next.add(mediaId);
+        return next;
+      });
+      redownloadMutation.mutate(
+        { mediaId, requested, reason },
+        {
+          onSettled: () => {
+            setPendingRedownloadIds((current) => {
+              const next = new Set(current);
+              next.delete(mediaId);
+              return next;
+            });
+          },
+        },
+      );
+    },
+    [redownloadMutation],
+  );
+
   const toggleSetValue = useCallback(<T,>(setter: Dispatch<SetStateAction<Set<T>>>, value: T) => {
     setter((current) => {
       const next = new Set(current);
@@ -2170,6 +2592,12 @@ export function GallerySection({ libraries }: GallerySectionProps) {
         onSearchChange={setSearch}
         shuffleEnabled={shuffleEnabled}
         onShuffleToggle={toggleShuffle}
+        sortValue={`${sortBy}:${sortDirection}`}
+        onSortChange={(value) => {
+          const [nextSortBy, nextSortDirection] = value.split(":");
+          setSortBy((nextSortBy as MediaListParams["sort_by"]) ?? "created_at");
+          setSortDirection((nextSortDirection as MediaListParams["sort_direction"]) ?? "desc");
+        }}
         page={page}
         totalPages={totalPages}
         totalItems={totalItems}
@@ -2365,11 +2793,18 @@ export function GallerySection({ libraries }: GallerySectionProps) {
       {activeModalIndex != null && enrichedItems.length > 0 && (
         <MediaModal
           items={enrichedItems}
+          availableTags={tagsQuery.data ?? []}
+          tagShortcuts={tagShortcuts}
+          modalShortcuts={modalShortcuts}
           initialIndex={activeModalIndex}
           onClose={handleModalClose}
           onNavigate={handleModalNavigate}
           onSetPreference={(mediaId, preference) => handleSetPreference(mediaId, preference)}
+          onToggleTag={handleToggleTag}
+          onSetRedownload={handleSetRedownload}
           isPreferenceUpdating={Boolean(pendingPreferenceIds.has(activeMedia?.item.id ?? -1))}
+          isTagUpdating={Boolean(pendingTagIds.has(activeMedia?.item.id ?? -1))}
+          isRedownloadUpdating={Boolean(pendingRedownloadIds.has(activeMedia?.item.id ?? -1))}
           onToggleShuffle={toggleShuffle}
           onDebug={logDebug}
         />

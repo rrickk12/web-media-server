@@ -2,26 +2,47 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
+  type AdminQueueStatus,
   type Library,
   type LibraryCreatePayload,
   type LibraryPath,
   type ConflictPreviewEntry,
   type ConflictResolution,
+  type TagSummary,
   cleanMissing,
+  createTag,
   importLibraryFolder,
   migrateLibrary,
   previewImportConflicts,
   previewMigrateConflicts,
+  retryFlaggedRedownload,
   triggerScan,
   fetchLibraries,
+  fetchQueueStatus,
+  fetchTags,
   createLibrary,
+  deleteTag,
   updateLibrary,
+  updateTag,
   deleteLibrary,
   getJob,
   resetDatabase,
   type Job,
   type ScanRequestBody,
 } from "./lib/api";
+import {
+  DEFAULT_MODAL_SHORTCUTS,
+  MODAL_SHORTCUT_ACTIONS,
+  MODAL_SHORTCUTS_STORAGE_KEY,
+  TAG_SHORTCUTS_STORAGE_KEY,
+  type ModalShortcutAction,
+  type ModalShortcutBinding,
+  type TagShortcutBinding,
+  getModalShortcutActionDefinition,
+  loadModalShortcuts,
+  loadTagShortcuts,
+  normaliseShortcutKey,
+} from "./lib/shortcuts";
 import { GallerySection } from "./components/gallery/GallerySection";
 
 function cn(...classes: Array<string | false | null | undefined>) {
@@ -61,6 +82,11 @@ function buildJobSummary(summary?: JobSummary | null) {
     { label: "Renamed", short: "Rn", value: summary.renamed },
     { label: "Kept Dest", short: "Kd", value: summary.kept_destination },
     { label: "Skipped", short: "Sk", value: summary.skipped },
+    { label: "Queued Probe", short: "Qp", value: summary.queued_probe },
+    { label: "Queued Preview", short: "Qv", value: summary.queued_preview },
+    { label: "Cleared Retry", short: "Cr", value: summary.cleared_redownload },
+    { label: "Still Missing", short: "Sm", value: summary.still_missing },
+    { label: "Flagged", short: "Fg", value: summary.total_flagged },
     { label: "Failed", short: "F", value: summary.failed },
   ];
   return entries.filter((entry) => typeof entry.value === "number");
@@ -72,6 +98,577 @@ function SectionContainer({ title, children }: { title: string; children: ReactN
       <h2 className="text-xl font-semibold text-neutral-100">{title}</h2>
       <div className="mt-4 space-y-4">{children}</div>
     </section>
+  );
+}
+
+function QueueStateBlock({
+  title,
+  status,
+}: {
+  title: string;
+  status: AdminQueueStatus["probe"] | AdminQueueStatus["preview"];
+}) {
+  return (
+    <div className="space-y-2 rounded border border-neutral-800 bg-neutral-950/60 p-3 text-xs text-neutral-300">
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="font-semibold text-neutral-100">{title}</span>
+        <span>Pending: {status.pending}</span>
+        <span>In progress: {status.in_progress}</span>
+        <span>Failed: {status.failed}</span>
+      </div>
+      {status.oldest_pending && (
+        <p className="text-neutral-500">
+          Oldest pending: {status.oldest_pending.filename} • {formatDate(status.oldest_pending.requested_at)}
+        </p>
+      )}
+      {status.oldest_in_progress && (
+        <p className="text-neutral-500">
+          Oldest in progress: {status.oldest_in_progress.filename} • {formatDate(status.oldest_in_progress.started_at)}
+        </p>
+      )}
+      {status.failed_samples.length > 0 && (
+        <div className="space-y-1">
+          <p className="text-red-300">Recent failures:</p>
+          <ul className="list-disc space-y-1 pl-4 text-red-200">
+            {status.failed_samples.slice(0, 3).map((sample) => (
+              <li key={`${title}-${sample.media_id}`}>
+                {sample.filename}: {sample.error ?? "unknown error"}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TagManagerSection() {
+  const queryClient = useQueryClient();
+  const { data: tags = [], isLoading, isError } = useQuery({
+    queryKey: ["tags"],
+    queryFn: () => fetchTags(),
+  });
+  const [newTagName, setNewTagName] = useState("");
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
+
+  useEffect(() => {
+    setDrafts((current) => {
+      const next = { ...current };
+      for (const tag of tags) {
+        if (!(tag.id in next)) {
+          next[tag.id] = tag.name;
+        }
+      }
+      return next;
+    });
+  }, [tags]);
+
+  const invalidate = () => {
+    queryClient.invalidateQueries({ queryKey: ["tags"] });
+    queryClient.invalidateQueries({ queryKey: ["media"] });
+    queryClient.invalidateQueries({ queryKey: ["media", "facets"] });
+  };
+
+  const createMutation = useMutation({
+    mutationFn: createTag,
+    onSuccess: () => {
+      setNewTagName("");
+      invalidate();
+    },
+  });
+
+  const updateMutation = useMutation({
+    mutationFn: ({ tagId, name }: { tagId: number; name: string }) => updateTag(tagId, { name }),
+    onSuccess: invalidate,
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (tagId: number) => deleteTag(tagId),
+    onSuccess: invalidate,
+  });
+
+  return (
+    <div className="space-y-4 rounded border border-neutral-800 bg-neutral-900/50 p-4">
+      <div>
+        <h3 className="text-sm font-semibold text-neutral-100">Tags</h3>
+        <p className="text-xs text-neutral-400">
+          Create, rename, and remove reusable tags for gallery tagging.
+        </p>
+      </div>
+
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="flex min-w-[240px] flex-1 flex-col text-xs text-neutral-300">
+          New tag
+          <input
+            value={newTagName}
+            onChange={(event) => setNewTagName(event.target.value)}
+            className="mt-1 rounded border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 focus:border-neutral-500 focus:outline-none"
+            placeholder="favorite-moment"
+          />
+        </label>
+        <button
+          type="button"
+          onClick={() => createMutation.mutate({ name: newTagName.trim() })}
+          disabled={!newTagName.trim() || createMutation.isLoading}
+          className={cn(
+            "rounded bg-emerald-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-emerald-500",
+            (!newTagName.trim() || createMutation.isLoading) && "cursor-not-allowed opacity-60",
+          )}
+        >
+          {createMutation.isLoading ? "Creating..." : "Create tag"}
+        </button>
+      </div>
+
+      {createMutation.isError && (
+        <p className="text-xs text-red-400">
+          {createMutation.error instanceof Error ? createMutation.error.message : "Failed to create tag."}
+        </p>
+      )}
+
+      {isLoading && <p className="text-xs text-neutral-500">Loading tags...</p>}
+      {isError && <p className="text-xs text-red-400">Failed to load tags.</p>}
+
+      {!isLoading && !isError && (
+        <div className="space-y-2">
+          {tags.length === 0 ? (
+            <p className="text-xs text-neutral-500">No tags defined yet.</p>
+          ) : (
+            tags.map((tag) => (
+              <div
+                key={tag.id}
+                className="flex flex-wrap items-center gap-3 rounded border border-neutral-800 bg-neutral-950/60 px-3 py-2 text-xs text-neutral-300"
+              >
+                <input
+                  value={drafts[tag.id] ?? tag.name}
+                  onChange={(event) =>
+                    setDrafts((current) => ({ ...current, [tag.id]: event.target.value }))
+                  }
+                  className="min-w-[180px] flex-1 rounded border border-neutral-700 bg-neutral-950 px-2 py-1 text-sm text-neutral-100"
+                />
+                <span className="text-neutral-500">Used {tag.usage_count} times</span>
+                <button
+                  type="button"
+                  onClick={() => updateMutation.mutate({ tagId: tag.id, name: (drafts[tag.id] ?? "").trim() })}
+                  disabled={!((drafts[tag.id] ?? "").trim()) || updateMutation.isLoading}
+                  className="rounded border border-neutral-700 px-2 py-1 transition hover:border-neutral-500 hover:text-neutral-100 disabled:opacity-50"
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  onClick={() => deleteMutation.mutate(tag.id)}
+                  disabled={deleteMutation.isLoading}
+                  className="rounded border border-red-700/60 px-2 py-1 text-red-200 transition hover:border-red-500 hover:text-red-100 disabled:opacity-50"
+                >
+                  Delete
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ShortcutConfigSection({
+  tags,
+  shortcuts,
+  modalShortcuts,
+  onChange,
+}: {
+  tags: TagSummary[];
+  shortcuts: TagShortcutBinding[];
+  modalShortcuts: ModalShortcutBinding[];
+  onChange: (bindings: TagShortcutBinding[]) => void;
+}) {
+  const [keyDraft, setKeyDraft] = useState("");
+  const [tagDraft, setTagDraft] = useState("");
+  const conflictsWithModalShortcut = modalShortcuts.some(
+    (binding) => binding.key === normaliseShortcutKey(keyDraft),
+  );
+
+  useEffect(() => {
+    if (!tagDraft && tags.length > 0) {
+      setTagDraft(tags[0].name);
+    }
+  }, [tagDraft, tags]);
+
+  const addShortcut = () => {
+    const key = normaliseShortcutKey(keyDraft);
+    const tagName = tagDraft.trim();
+    if (!key || !tagName || modalShortcuts.some((binding) => binding.key === key)) return;
+    const next = shortcuts.filter((entry) => entry.key !== key);
+    next.push({ key, tag_name: tagName });
+    next.sort((left, right) => left.key.localeCompare(right.key));
+    onChange(next);
+    setKeyDraft("");
+  };
+
+  return (
+    <div className="space-y-4 rounded border border-neutral-800 bg-neutral-900/50 p-4">
+      <div>
+        <h3 className="text-sm font-semibold text-neutral-100">Tag Shortcuts</h3>
+        <p className="text-xs text-neutral-400">
+          These mappings work while the gallery modal is open. Triggering a shortcut toggles the mapped tag on the current media item.
+        </p>
+      </div>
+
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="flex w-24 flex-col text-xs text-neutral-300">
+          Key
+          <input
+            value={keyDraft}
+            onChange={(event) => setKeyDraft(normaliseShortcutKey(event.target.value))}
+            maxLength={1}
+            className="mt-1 rounded border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 uppercase focus:border-neutral-500 focus:outline-none"
+            placeholder="g"
+          />
+        </label>
+        <label className="flex min-w-[220px] flex-1 flex-col text-xs text-neutral-300">
+          Tag
+          <select
+            value={tagDraft}
+            onChange={(event) => setTagDraft(event.target.value)}
+            className="mt-1 rounded border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 focus:border-neutral-500 focus:outline-none"
+          >
+            {tags.length === 0 ? (
+              <option value="">No tags available</option>
+            ) : (
+              tags.map((tag) => (
+                <option key={tag.id} value={tag.name}>
+                  {tag.name}
+                </option>
+              ))
+            )}
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={addShortcut}
+          disabled={!normaliseShortcutKey(keyDraft) || !tagDraft.trim() || conflictsWithModalShortcut}
+          className={cn(
+            "rounded bg-sky-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-500",
+            (!normaliseShortcutKey(keyDraft) || !tagDraft.trim() || conflictsWithModalShortcut) &&
+              "cursor-not-allowed opacity-60",
+          )}
+        >
+          Save mapping
+        </button>
+      </div>
+
+      {conflictsWithModalShortcut && (
+        <p className="text-xs text-amber-300">
+          This key is already used by a modal action shortcut. Remove or change that modal binding first.
+        </p>
+      )}
+
+      {shortcuts.length === 0 ? (
+        <p className="text-xs text-neutral-500">No shortcut mappings yet.</p>
+      ) : (
+        <div className="space-y-2">
+          {shortcuts.map((binding) => {
+            const missing = !tags.some((tag) => tag.name === binding.tag_name);
+            const conflicts = modalShortcuts.some((entry) => entry.key === binding.key);
+            return (
+              <div
+                key={`${binding.key}:${binding.tag_name}`}
+                className="flex flex-wrap items-center justify-between gap-3 rounded border border-neutral-800 bg-neutral-950/60 px-3 py-2 text-xs text-neutral-300"
+              >
+                <div className="flex items-center gap-3">
+                  <span className="rounded border border-neutral-700 px-2 py-1 font-semibold uppercase text-neutral-100">
+                    {binding.key}
+                  </span>
+                  <span>{binding.tag_name}</span>
+                  {missing && <span className="text-amber-300">tag missing</span>}
+                  {conflicts && <span className="text-amber-300">conflicts with modal action</span>}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onChange(shortcuts.filter((entry) => entry.key !== binding.key))}
+                  className="rounded border border-neutral-700 px-2 py-1 transition hover:border-neutral-500 hover:text-neutral-100"
+                >
+                  Remove
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function formatModalShortcutAmount(binding: ModalShortcutBinding): string | null {
+  const definition = getModalShortcutActionDefinition(binding.action);
+  if (!definition?.amountMode || binding.amount == null) {
+    return null;
+  }
+
+  if (definition.amountMode === "seconds") {
+    const prefix = binding.amount > 0 ? "+" : "";
+    return `${prefix}${binding.amount}s`;
+  }
+
+  const prefix = binding.amount > 0 ? "+" : "";
+  return `${prefix}${binding.amount}%`;
+}
+
+function ModalShortcutConfigSection({
+  shortcuts,
+  tagShortcuts,
+  onChange,
+}: {
+  shortcuts: ModalShortcutBinding[];
+  tagShortcuts: TagShortcutBinding[];
+  onChange: (bindings: ModalShortcutBinding[]) => void;
+}) {
+  const [keyDraft, setKeyDraft] = useState("");
+  const [actionDraft, setActionDraft] = useState<ModalShortcutAction>(DEFAULT_MODAL_SHORTCUTS[0].action);
+  const [amountDraft, setAmountDraft] = useState<string>(
+    String(getModalShortcutActionDefinition(DEFAULT_MODAL_SHORTCUTS[0].action)?.defaultAmount ?? ""),
+  );
+
+  const actionDefinition = getModalShortcutActionDefinition(actionDraft);
+  const conflictsWithTagShortcut = tagShortcuts.some(
+    (binding) => binding.key === normaliseShortcutKey(keyDraft),
+  );
+
+  useEffect(() => {
+    if (!actionDefinition?.amountMode) {
+      setAmountDraft("");
+      return;
+    }
+    setAmountDraft(String(actionDefinition.defaultAmount ?? ""));
+  }, [actionDefinition?.amountMode, actionDefinition?.defaultAmount, actionDraft]);
+
+  const addShortcut = () => {
+    const key = normaliseShortcutKey(keyDraft);
+    if (!key || !actionDefinition || conflictsWithTagShortcut) return;
+
+    const next = shortcuts.filter((entry) => entry.key !== key);
+    const binding: ModalShortcutBinding = { key, action: actionDraft };
+    if (actionDefinition.amountMode) {
+      const amount = Number(amountDraft);
+      if (!Number.isFinite(amount)) return;
+      binding.amount = amount;
+    }
+    next.push(binding);
+    next.sort((left, right) => left.key.localeCompare(right.key));
+    onChange(next);
+    setKeyDraft("");
+  };
+
+  return (
+    <div className="space-y-4 rounded border border-neutral-800 bg-neutral-900/50 p-4">
+      <div>
+        <h3 className="text-sm font-semibold text-neutral-100">Modal Action Shortcuts</h3>
+        <p className="text-xs text-neutral-400">
+          Configure single-key modal actions such as navigation and seek behavior. These bindings take precedence over tag shortcuts.
+        </p>
+      </div>
+
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="flex w-24 flex-col text-xs text-neutral-300">
+          Key
+          <input
+            value={keyDraft}
+            onChange={(event) => setKeyDraft(normaliseShortcutKey(event.target.value))}
+            maxLength={1}
+            className="mt-1 rounded border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 uppercase focus:border-neutral-500 focus:outline-none"
+            placeholder="j"
+          />
+        </label>
+        <label className="flex min-w-[220px] flex-1 flex-col text-xs text-neutral-300">
+          Action
+          <select
+            value={actionDraft}
+            onChange={(event) => setActionDraft(event.target.value as ModalShortcutAction)}
+            className="mt-1 rounded border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 focus:border-neutral-500 focus:outline-none"
+          >
+            {MODAL_SHORTCUT_ACTIONS.map((action) => (
+              <option key={action.value} value={action.value}>
+                {action.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        {actionDefinition?.amountMode && (
+          <label className="flex w-36 flex-col text-xs text-neutral-300">
+            {actionDefinition.amountMode === "seconds" ? "Seconds" : "Percent"}
+            <input
+              value={amountDraft}
+              onChange={(event) => setAmountDraft(event.target.value)}
+              type="number"
+              step={actionDefinition.amountStep ?? 1}
+              className="mt-1 rounded border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 focus:border-neutral-500 focus:outline-none"
+            />
+          </label>
+        )}
+        <button
+          type="button"
+          onClick={addShortcut}
+          disabled={
+            !normaliseShortcutKey(keyDraft) ||
+            !actionDefinition ||
+            conflictsWithTagShortcut ||
+            (actionDefinition.amountMode && !Number.isFinite(Number(amountDraft)))
+          }
+          className={cn(
+            "rounded bg-amber-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-amber-500",
+            (!normaliseShortcutKey(keyDraft) ||
+              !actionDefinition ||
+              conflictsWithTagShortcut ||
+              (actionDefinition.amountMode && !Number.isFinite(Number(amountDraft)))) &&
+              "cursor-not-allowed opacity-60",
+          )}
+        >
+          Save action
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange(DEFAULT_MODAL_SHORTCUTS)}
+          className="rounded border border-neutral-700 px-3 py-2 text-xs transition hover:border-neutral-500 hover:text-neutral-100"
+        >
+          Reset defaults
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange([])}
+          className="rounded border border-neutral-700 px-3 py-2 text-xs transition hover:border-neutral-500 hover:text-neutral-100"
+        >
+          Clear all
+        </button>
+      </div>
+
+      {actionDefinition && (
+        <p className="text-xs text-neutral-500">{actionDefinition.description}</p>
+      )}
+
+      {conflictsWithTagShortcut && (
+        <p className="text-xs text-amber-300">
+          This key is already used by a tag shortcut. Remove or change that tag binding first.
+        </p>
+      )}
+
+      {shortcuts.length === 0 ? (
+        <p className="text-xs text-neutral-500">No modal action shortcuts configured.</p>
+      ) : (
+        <div className="space-y-2">
+          {shortcuts.map((binding) => {
+            const definition = getModalShortcutActionDefinition(binding.action);
+            const amountLabel = formatModalShortcutAmount(binding);
+            const conflicts = tagShortcuts.some((entry) => entry.key === binding.key);
+            return (
+              <div
+                key={`${binding.key}:${binding.action}`}
+                className="flex flex-wrap items-center justify-between gap-3 rounded border border-neutral-800 bg-neutral-950/60 px-3 py-2 text-xs text-neutral-300"
+              >
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="rounded border border-neutral-700 px-2 py-1 font-semibold uppercase text-neutral-100">
+                    {binding.key}
+                  </span>
+                  <span>{definition?.label ?? binding.action}</span>
+                  {amountLabel && <span className="text-neutral-500">{amountLabel}</span>}
+                  {conflicts && <span className="text-amber-300">conflicts with tag shortcut</span>}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onChange(shortcuts.filter((entry) => entry.key !== binding.key))}
+                  className="rounded border border-neutral-700 px-2 py-1 transition hover:border-neutral-500 hover:text-neutral-100"
+                >
+                  Remove
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function QueueStatusSection({
+  libraryId,
+  onJobCreated,
+}: {
+  libraryId?: number;
+  onJobCreated: (job: Job) => void;
+}) {
+  const queryClient = useQueryClient();
+  const queueQuery = useQuery({
+    queryKey: ["admin", "queue-status"],
+    queryFn: fetchQueueStatus,
+    refetchInterval: 5000,
+  });
+
+  const retryMutation = useMutation({
+    mutationFn: () => retryFlaggedRedownload(libraryId != null ? { library_id: libraryId } : {}),
+    onSuccess: (job) => {
+      onJobCreated(job);
+      queryClient.invalidateQueries({ queryKey: ["admin", "queue-status"] });
+      queryClient.invalidateQueries({ queryKey: ["media"] });
+    },
+  });
+
+  return (
+    <div className="space-y-4 rounded border border-neutral-800 bg-neutral-900/50 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-neutral-100">Worker Queues</h3>
+          <p className="text-xs text-neutral-400">
+            Probe, preview, and flagged re-download state for the current app.
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => queueQuery.refetch()}
+            className="rounded border border-neutral-700 px-2 py-1 text-xs transition hover:border-neutral-500 hover:text-neutral-100"
+          >
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => retryMutation.mutate()}
+            disabled={retryMutation.isLoading}
+            className={cn(
+              "rounded bg-amber-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-amber-500",
+              retryMutation.isLoading && "cursor-not-allowed opacity-60",
+            )}
+          >
+            {retryMutation.isLoading ? "Queueing..." : "Retry flagged media"}
+          </button>
+        </div>
+      </div>
+
+      {queueQuery.isLoading && <p className="text-xs text-neutral-500">Loading queue status...</p>}
+      {queueQuery.isError && <p className="text-xs text-red-400">Failed to load queue status.</p>}
+
+      {queueQuery.data && (
+        <div className="grid gap-3 lg:grid-cols-3">
+          <QueueStateBlock title="Probe Queue" status={queueQuery.data.probe} />
+          <QueueStateBlock title="Preview Queue" status={queueQuery.data.preview} />
+          <div className="space-y-2 rounded border border-neutral-800 bg-neutral-950/60 p-3 text-xs text-neutral-300">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-semibold text-neutral-100">Re-download Queue</span>
+              <span>Flagged: {queueQuery.data.redownload.flagged}</span>
+            </div>
+            {queueQuery.data.redownload.recent_samples.length > 0 ? (
+              <ul className="list-disc space-y-1 pl-4 text-neutral-400">
+                {queueQuery.data.redownload.recent_samples.slice(0, 3).map((sample) => (
+                  <li key={`redownload-${sample.media_id}`}>
+                    {sample.filename}: {sample.error ?? "manual review"}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-neutral-500">No flagged media right now.</p>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -667,6 +1264,9 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
             <p className="text-xs text-neutral-400">
               Move files into this library root and ingest metadata.
             </p>
+            <p className="mt-1 text-[11px] text-neutral-500">
+              Use the dry run first to preview conflicts without moving files.
+            </p>
           </div>
           <label className="flex flex-col text-xs text-neutral-300">
             Source path
@@ -738,13 +1338,13 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
                       "cursor-not-allowed opacity-60",
                   )}
                 >
-                  {importPreviewMutation.isLoading ? "Scanning conflicts..." : "Preview conflicts"}
+                  {importPreviewMutation.isLoading ? "Running dry run..." : "Dry run import"}
                 </button>
                 {importPreviewMutation.isError && (
                   <span className="text-red-400">Failed to load conflicts.</span>
                 )}
                 {importPreviewMutation.isSuccess && importConflictTotal === 0 && (
-                  <span>No conflicts detected yet.</span>
+                  <span>Dry run complete: no conflicts detected.</span>
                 )}
               </div>
               {importConflictPreview.length > 0 && (
@@ -790,6 +1390,9 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
             <h4 className="text-sm font-semibold text-neutral-100">Migrate Library</h4>
             <p className="text-xs text-neutral-400">
               Move existing library items to a new root and optionally merge destination files.
+            </p>
+            <p className="mt-1 text-[11px] text-neutral-500">
+              Use the dry run first to preview conflicts and merge behavior before moving files.
             </p>
           </div>
           <label className="flex flex-col text-xs text-neutral-300">
@@ -859,13 +1462,13 @@ function LibraryCard({ library, onScan }: LibraryCardProps) {
                       "cursor-not-allowed opacity-60",
                   )}
                 >
-                  {migratePreviewMutation.isLoading ? "Scanning conflicts..." : "Preview conflicts"}
+                  {migratePreviewMutation.isLoading ? "Running dry run..." : "Dry run migration"}
                 </button>
                 {migratePreviewMutation.isError && (
                   <span className="text-red-400">Failed to load conflicts.</span>
                 )}
                 {migratePreviewMutation.isSuccess && migrateConflictTotal === 0 && (
-                  <span>No conflicts detected yet.</span>
+                  <span>Dry run complete: no conflicts detected.</span>
                 )}
               </div>
               {migrateConflictPreview.length > 0 && (
@@ -975,9 +1578,15 @@ function App() {
     queryKey: ["libraries"],
     queryFn: fetchLibraries,
   });
+  const { data: tags = [] } = useQuery({
+    queryKey: ["tags"],
+    queryFn: () => fetchTags(),
+  });
 
   const [activeJobIds, setActiveJobIds] = useState<number[]>([]);
   const [recentJobs, setRecentJobs] = useState<Job[]>([]);
+  const [tagShortcuts, setTagShortcuts] = useState<TagShortcutBinding[]>(() => loadTagShortcuts());
+  const [modalShortcuts, setModalShortcuts] = useState<ModalShortcutBinding[]>(() => loadModalShortcuts());
   const resetMutation = useMutation({
     mutationFn: resetDatabase,
     onSuccess: () => {
@@ -998,6 +1607,16 @@ function App() {
     queryClient.invalidateQueries({ queryKey: ["libraries"] });
     queryClient.invalidateQueries({ queryKey: ["media"] });
   };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(TAG_SHORTCUTS_STORAGE_KEY, JSON.stringify(tagShortcuts));
+  }, [tagShortcuts]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(MODAL_SHORTCUTS_STORAGE_KEY, JSON.stringify(modalShortcuts));
+  }, [modalShortcuts]);
 
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100">
@@ -1057,7 +1676,27 @@ function App() {
         </section>
 
         <SectionContainer title="Gallery">
-          <GallerySection libraries={libraries} />
+          <GallerySection
+            libraries={libraries}
+            tagShortcuts={tagShortcuts}
+            modalShortcuts={modalShortcuts}
+          />
+        </SectionContainer>
+
+        <SectionContainer title="Configuration">
+          <TagManagerSection />
+          <ShortcutConfigSection
+            tags={tags}
+            shortcuts={tagShortcuts}
+            modalShortcuts={modalShortcuts}
+            onChange={setTagShortcuts}
+          />
+          <ModalShortcutConfigSection
+            shortcuts={modalShortcuts}
+            tagShortcuts={tagShortcuts}
+            onChange={setModalShortcuts}
+          />
+          <QueueStatusSection onJobCreated={handleJobCreated} />
         </SectionContainer>
 
         {activeJobIds.length > 0 && (

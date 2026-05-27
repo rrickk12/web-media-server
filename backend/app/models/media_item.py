@@ -126,3 +126,6 @@ class MediaItem(SQLModel, table=True):
     preview_requested_at: Optional[datetime] = Field(default=None, index=True)
     preview_started_at: Optional[datetime] = Field(default=None)
     preview_error: Optional[str] = Field(default=None, max_length=512)
+    redownload_requested: bool = Field(default=False, index=True)
+    redownload_reason: Optional[str] = Field(default=None, max_length=512)
+    redownload_requested_at: Optional[datetime] = Field(default=None, index=True)

@@ -34,7 +34,22 @@ _preview_counter = 0
 
 
 def _get_state() -> tuple[asyncio.PriorityQueue[tuple[int, int, int]], asyncio.Lock]:
-    global _preview_queue, _preview_lock
+    global _preview_queue, _preview_lock, _preview_counter
+    current_loop = asyncio.get_running_loop()
+    queue_loop = getattr(_preview_queue, "_loop", None)
+    lock_loop = getattr(_preview_lock, "_loop", None)
+
+    if queue_loop is not None and queue_loop is not current_loop:
+        _preview_queue = None
+        _preview_lock = None
+        _preview_running_ids.clear()
+        _preview_enqueued_priorities.clear()
+        _preview_last_requested_at.clear()
+        _preview_counter = 0
+
+    if lock_loop is not None and lock_loop is not current_loop:
+        _preview_lock = None
+
     if _preview_queue is None:
         _preview_queue = asyncio.PriorityQueue()
     if _preview_lock is None:
@@ -153,6 +168,9 @@ async def generate_media_preview(media_id: int) -> None:
             media.preview_requested_at = None
             media.preview_started_at = datetime.utcnow()
             media.preview_error = "missing"
+            media.redownload_requested = True
+            media.redownload_reason = "preview failed: source file missing"
+            media.redownload_requested_at = datetime.utcnow()
             session.add(media)
             await session.commit()
             return
@@ -208,6 +226,9 @@ async def generate_media_preview(media_id: int) -> None:
             media.preview_priority = 0
             media.preview_requested_at = None
             media.preview_error = "timed out"
+            media.redownload_requested = True
+            media.redownload_reason = "preview failed: timed out"
+            media.redownload_requested_at = datetime.utcnow()
             session.add(media)
             await session.commit()
             logger.warning("preview generation timed out: media_id=%s source=%s", media_id, source_path)
@@ -216,6 +237,9 @@ async def generate_media_preview(media_id: int) -> None:
             media.preview_priority = 0
             media.preview_requested_at = None
             media.preview_error = str(exc)
+            media.redownload_requested = True
+            media.redownload_reason = f"preview failed: {exc}"[:512]
+            media.redownload_requested_at = datetime.utcnow()
             session.add(media)
             await session.commit()
             logger.warning(
@@ -230,6 +254,9 @@ async def generate_media_preview(media_id: int) -> None:
             media.preview_priority = 0
             media.preview_requested_at = None
             media.preview_error = str(exc)
+            media.redownload_requested = True
+            media.redownload_reason = f"preview failed: {exc}"[:512]
+            media.redownload_requested_at = datetime.utcnow()
             session.add(media)
             await session.commit()
             logger.warning(

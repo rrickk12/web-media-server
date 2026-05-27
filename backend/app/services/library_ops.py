@@ -121,6 +121,47 @@ def _normalise_conflict_id(value: str) -> str:
     return value.replace("\\", "/").lower()
 
 
+def _normalise_path_for_compare(path: Path | str) -> str:
+    return str(path).replace("\\", "/").lower().rstrip("/")
+
+
+async def _replace_library_paths(
+    session: AsyncSession,
+    *,
+    library_id: int,
+    destination_root: Path,
+) -> None:
+    stmt_paths = select(LibraryPath).where(LibraryPath.library_id == library_id)
+    result_paths = await session.exec(stmt_paths)
+    for path_entry in result_paths.scalars().all():
+        await session.delete(path_entry)
+    session.add(LibraryPath(library_id=library_id, path=str(destination_root), recursive=True))
+
+
+async def _clear_library_paths(session: AsyncSession, *, library_id: int) -> None:
+    stmt_paths = select(LibraryPath).where(LibraryPath.library_id == library_id)
+    result_paths = await session.exec(stmt_paths)
+    for path_entry in result_paths.scalars().all():
+        await session.delete(path_entry)
+
+
+async def _ensure_library_path(
+    session: AsyncSession,
+    *,
+    library_id: int,
+    destination_root: Path,
+) -> None:
+    dest_key = _normalise_path_for_compare(destination_root)
+    stmt_paths = select(LibraryPath).where(LibraryPath.library_id == library_id)
+    result_paths = await session.exec(stmt_paths)
+    for path_entry in result_paths.scalars().all():
+        if _normalise_path_for_compare(path_entry.path) == dest_key:
+            path_entry.path = str(destination_root)
+            path_entry.recursive = True
+            return
+    session.add(LibraryPath(library_id=library_id, path=str(destination_root), recursive=True))
+
+
 def _safe_filename(value: str) -> str | None:
     candidate = Path(value).name.strip()
     if not candidate or candidate in (".", ".."):
@@ -642,11 +683,10 @@ async def migrate_library_to_root(
     if update_library_paths:
         library.root_path = str(dest_root)
         library.updated_at = datetime.utcnow()
-        stmt_paths = select(LibraryPath).where(LibraryPath.library_id == library.id)
-        result_paths = await session.exec(stmt_paths)
-        for path_entry in result_paths.scalars().all():
-            await session.delete(path_entry)
-        session.add(LibraryPath(library_id=library.id, path=str(dest_root), recursive=True))
+        if skipped or missing or failed:
+            await _ensure_library_path(session, library_id=library.id, destination_root=dest_root)
+        else:
+            await _replace_library_paths(session, library_id=library.id, destination_root=dest_root)
         await session.commit()
 
     merged_created = 0
@@ -697,10 +737,12 @@ async def migrate_library_to_root(
             .where(MediaItem.library_id == library.id)
             .values(library_id=merge_target_library_id)
         )
-        stmt_paths = select(LibraryPath).where(LibraryPath.library_id == library.id)
-        result_paths = await session.exec(stmt_paths)
-        for path_entry in result_paths.scalars().all():
-            await session.delete(path_entry)
+        await _ensure_library_path(
+            session,
+            library_id=merge_target_library_id,
+            destination_root=dest_root,
+        )
+        await _clear_library_paths(session, library_id=library.id)
         library.root_path = None
         library.updated_at = datetime.utcnow()
         await session.commit()

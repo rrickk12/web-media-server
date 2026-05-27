@@ -193,6 +193,24 @@ export interface LibraryMigratePreviewPayload {
   allow_existing_root?: boolean;
 }
 
+export interface TagSummary {
+  id: number;
+  name: string;
+  color: string | null;
+  created_at: string;
+  usage_count: number;
+}
+
+export interface TagCreatePayload {
+  name: string;
+  color?: string | null;
+}
+
+export interface TagUpdatePayload {
+  name?: string | null;
+  color?: string | null;
+}
+
 export type MediaPreference = "neutral" | "liked" | "favorite" | "disliked";
 
 export type MediaKind = "image" | "gif" | "video" | "audio";
@@ -227,8 +245,12 @@ export interface MediaItem {
   created_at: string;
   is_missing: boolean;
   relative_dir: string | null;
+  tags: string[];
   preview_url: string;
   file_url: string;
+  redownload_requested: boolean;
+  redownload_reason: string | null;
+  redownload_requested_at: string | null;
 }
 
 export interface MediaUpdatePayload {
@@ -247,6 +269,8 @@ export interface MediaListParams {
   search?: string;
   page?: number;
   page_size?: number;
+  sort_by?: "created_at" | "modified_at" | "filename" | "size_bytes";
+  sort_direction?: "asc" | "desc";
   shuffle?: boolean;
   shuffle_seed?: number;
 }
@@ -318,6 +342,49 @@ export interface TrashDislikedSummary {
   }>;
 }
 
+export interface ToggleMediaTagPayload {
+  name: string;
+}
+
+export interface MediaRedownloadPayload {
+  reason?: string | null;
+}
+
+export interface RetryFlaggedRedownloadPayload {
+  library_id?: number;
+}
+
+export interface QueueMediaSample {
+  media_id: number;
+  filename: string;
+  path: string;
+  requested_at: string | null;
+  started_at: string | null;
+  error: string | null;
+}
+
+export interface WorkerQueueStatus {
+  pending: number;
+  in_progress: number;
+  failed: number;
+  oldest_pending: QueueMediaSample | null;
+  oldest_in_progress: QueueMediaSample | null;
+  failed_samples: QueueMediaSample[];
+}
+
+export interface RedownloadQueueStatus {
+  flagged: number;
+  recent_samples: QueueMediaSample[];
+}
+
+export interface AdminQueueStatus {
+  probe_worker_enabled: boolean;
+  preview_worker_enabled: boolean;
+  probe: WorkerQueueStatus;
+  preview: WorkerQueueStatus;
+  redownload: RedownloadQueueStatus;
+}
+
 
 
 export type JobStatus = "queued" | "running" | "completed" | "failed";
@@ -337,6 +404,11 @@ export interface JobResultSummary {
     renamed?: number;
     kept_destination?: number;
     skipped?: number;
+    queued_probe?: number;
+    queued_preview?: number;
+    cleared_redownload?: number;
+    still_missing?: number;
+    total_flagged?: number;
   };
 }
 
@@ -363,6 +435,27 @@ export async function updateMedia(mediaId: number, payload: MediaUpdatePayload):
   return data;
 }
 
+export async function toggleMediaTag(
+  mediaId: number,
+  payload: ToggleMediaTagPayload,
+): Promise<MediaItem> {
+  const { data } = await api.post<MediaItem>(`/media/${mediaId}/tags/toggle`, payload);
+  return data;
+}
+
+export async function flagMediaForRedownload(
+  mediaId: number,
+  payload: MediaRedownloadPayload = {},
+): Promise<MediaItem> {
+  const { data } = await api.post<MediaItem>(`/media/${mediaId}/redownload`, payload);
+  return data;
+}
+
+export async function clearMediaRedownload(mediaId: number): Promise<MediaItem> {
+  const { data } = await api.delete<MediaItem>(`/media/${mediaId}/redownload`);
+  return data;
+}
+
 export async function fetchMediaFacets(libraryId?: number): Promise<MediaFacets> {
   const params = libraryId != null ? { library_id: libraryId } : undefined;
   const { data } = await api.get<MediaFacets>("/media/facets", { params });
@@ -372,6 +465,26 @@ export async function fetchMediaFacets(libraryId?: number): Promise<MediaFacets>
 export async function fetchLibraries(): Promise<Library[]> {
   const { data } = await api.get<Library[]>("/libraries/");
   return data;
+}
+
+export async function fetchTags(search?: string): Promise<TagSummary[]> {
+  const params = search?.trim() ? { search: search.trim() } : undefined;
+  const { data } = await api.get<TagSummary[]>("/tags/", { params });
+  return data;
+}
+
+export async function createTag(payload: TagCreatePayload): Promise<TagSummary> {
+  const { data } = await api.post<TagSummary>("/tags/", payload);
+  return data;
+}
+
+export async function updateTag(tagId: number, payload: TagUpdatePayload): Promise<TagSummary> {
+  const { data } = await api.patch<TagSummary>(`/tags/${tagId}`, payload);
+  return data;
+}
+
+export async function deleteTag(tagId: number): Promise<void> {
+  await api.delete(`/tags/${tagId}`);
 }
 
 export async function createLibrary(payload: LibraryCreatePayload): Promise<Library> {
@@ -458,6 +571,18 @@ export async function rerollShuffleKeys(
   payload: ShuffleRerollRequest,
 ): Promise<ShuffleRerollResponse> {
   const { data } = await api.post<ShuffleRerollResponse>("/media/shuffle/reroll", payload);
+  return data;
+}
+
+export async function retryFlaggedRedownload(
+  payload: RetryFlaggedRedownloadPayload = {},
+): Promise<Job> {
+  const { data } = await api.post<Job>("/media/redownload/retry", payload);
+  return data;
+}
+
+export async function fetchQueueStatus(): Promise<AdminQueueStatus> {
+  const { data } = await api.get<AdminQueueStatus>("/admin/queue-status");
   return data;
 }
 

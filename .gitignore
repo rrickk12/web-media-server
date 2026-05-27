@@ -20,5 +20,6 @@ Thumbs.db
 
 # Runtime artifacts
 .var/
+backend/var/
 logs/
 media/

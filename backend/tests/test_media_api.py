@@ -61,7 +61,11 @@ def client_fixture() -> Generator[TestClient, None, None]:
     db_path = TEST_DB_DIR / f"test_{uuid4().hex}.db"
     CURRENT_DB_PATH = db_path
 
+    previous_probe = os.environ.get("WMS_PROBE_WORKER_ENABLED")
+    previous_preview = os.environ.get("WMS_PREVIEW_WORKER_ENABLED")
     os.environ["WMS_DATABASE_URL"] = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+    os.environ["WMS_PROBE_WORKER_ENABLED"] = "false"
+    os.environ["WMS_PREVIEW_WORKER_ENABLED"] = "false"
     get_settings.cache_clear()
     get_engine.cache_clear()
     get_session_factory.cache_clear()
@@ -74,6 +78,14 @@ def client_fixture() -> Generator[TestClient, None, None]:
     asyncio.run(engine.dispose())
     get_engine.cache_clear()
     get_session_factory.cache_clear()
+    if previous_probe is None:
+        os.environ.pop("WMS_PROBE_WORKER_ENABLED", None)
+    else:
+        os.environ["WMS_PROBE_WORKER_ENABLED"] = previous_probe
+    if previous_preview is None:
+        os.environ.pop("WMS_PREVIEW_WORKER_ENABLED", None)
+    else:
+        os.environ["WMS_PREVIEW_WORKER_ENABLED"] = previous_preview
     cleanup_db(db_path)
     CURRENT_DB_PATH = None
 
@@ -333,6 +345,27 @@ def test_list_media_supports_filters(client: TestClient) -> None:
     assert tag_payload["items"][0]["filename"] == "photo.jpg"
 
 
+def test_list_media_supports_sorting(client: TestClient) -> None:
+    library = asyncio.run(seed_media_async())
+    api_prefix = get_settings().api_prefix.rstrip("/")
+
+    name_response = client.get(
+        f"{api_prefix}/media/",
+        params={"library_id": library.id, "sort_by": "filename", "sort_direction": "asc", "page_size": 10},
+    )
+    assert name_response.status_code == 200
+    name_items = name_response.json()["items"]
+    assert [item["filename"] for item in name_items] == ["photo.jpg", "video.mp4"]
+
+    size_response = client.get(
+        f"{api_prefix}/media/",
+        params={"library_id": library.id, "sort_by": "size_bytes", "sort_direction": "desc", "page_size": 10},
+    )
+    assert size_response.status_code == 200
+    size_items = size_response.json()["items"]
+    assert [item["filename"] for item in size_items] == ["video.mp4", "photo.jpg"]
+
+
 def test_list_media_shuffle_seed_persists(client: TestClient) -> None:
     library = asyncio.run(seed_media_async())
 
@@ -453,6 +486,122 @@ def test_update_media_preference(client: TestClient) -> None:
     assert follow_up.status_code == 200
     fetched = follow_up.json()
     assert fetched["preference"] == MediaPreference.LIKED.value
+
+
+def test_toggle_media_tag_updates_item(client: TestClient) -> None:
+    library = asyncio.run(seed_media_async())
+    api_prefix = get_settings().api_prefix.rstrip("/")
+
+    list_response = client.get(
+        f"{api_prefix}/media/",
+        params={"library_id": library.id, "page_size": 10},
+    )
+    assert list_response.status_code == 200
+    items = {item["filename"]: item for item in list_response.json()["items"]}
+    photo = items["photo.jpg"]
+
+    remove_response = client.post(
+        f"{api_prefix}/media/{photo['id']}/tags/toggle",
+        json={"name": "featured"},
+    )
+    assert remove_response.status_code == 200
+    assert remove_response.json()["tags"] == []
+
+    add_response = client.post(
+        f"{api_prefix}/media/{photo['id']}/tags/toggle",
+        json={"name": "review"},
+    )
+    assert add_response.status_code == 200
+    updated = add_response.json()
+    assert updated["tags"] == ["review"]
+
+    follow_up = client.get(f"{api_prefix}/media/{photo['id']}")
+    assert follow_up.status_code == 200
+    assert follow_up.json()["tags"] == ["review"]
+
+
+def test_tag_crud_endpoints(client: TestClient) -> None:
+    api_prefix = get_settings().api_prefix.rstrip("/")
+
+    create_response = client.post(f"{api_prefix}/tags/", json={"name": "archive-review"})
+    assert create_response.status_code == 201
+    created = create_response.json()
+    assert created["name"] == "archive-review"
+    assert created["usage_count"] == 0
+
+    update_response = client.patch(
+        f"{api_prefix}/tags/{created['id']}",
+        json={"name": "archive-reviewed"},
+    )
+    assert update_response.status_code == 200
+    assert update_response.json()["name"] == "archive-reviewed"
+
+    list_response = client.get(f"{api_prefix}/tags/")
+    assert list_response.status_code == 200
+    tag_names = {tag["name"] for tag in list_response.json()}
+    assert "archive-reviewed" in tag_names
+
+    delete_response = client.delete(f"{api_prefix}/tags/{created['id']}")
+    assert delete_response.status_code == 204
+
+    follow_up = client.get(f"{api_prefix}/tags/")
+    assert follow_up.status_code == 200
+    remaining = {tag["name"] for tag in follow_up.json()}
+    assert "archive-reviewed" not in remaining
+
+
+def test_redownload_flag_and_retry_job(client: TestClient) -> None:
+    library = asyncio.run(seed_media_async())
+    api_prefix = get_settings().api_prefix.rstrip("/")
+
+    list_response = client.get(
+        f"{api_prefix}/media/",
+        params={"library_id": library.id, "page_size": 10},
+    )
+    assert list_response.status_code == 200
+    photo = next(item for item in list_response.json()["items"] if item["filename"] == "photo.jpg")
+
+    flag_response = client.post(
+        f"{api_prefix}/media/{photo['id']}/redownload",
+        json={"reason": "corrupt file"},
+    )
+    assert flag_response.status_code == 200
+    flagged = flag_response.json()
+    assert flagged["redownload_requested"] is True
+    assert flagged["redownload_reason"] == "corrupt file"
+
+    queue_response = client.get(f"{api_prefix}/admin/queue-status")
+    assert queue_response.status_code == 200
+    queue_payload = queue_response.json()
+    assert queue_payload["redownload"]["flagged"] >= 1
+
+    retry_response = client.post(
+        f"{api_prefix}/media/redownload/retry",
+        json={"library_id": library.id},
+    )
+    assert retry_response.status_code == 202
+    job_id = retry_response.json()["id"]
+
+    job_data = None
+    for _ in range(100):
+        job_response = client.get(f"{api_prefix}/jobs/{job_id}")
+        assert job_response.status_code == 200
+        job_data = job_response.json()
+        if job_data["status"] in {"completed", "failed"}:
+            break
+        time.sleep(0.1)
+
+    assert job_data is not None
+    assert job_data["status"] == "completed", job_data
+    summary = job_data.get("result", {}).get("summary", {})
+    assert summary.get("total_flagged") == 1
+    assert summary.get("cleared_redownload") == 1
+
+    follow_up = client.get(f"{api_prefix}/media/{photo['id']}")
+    assert follow_up.status_code == 200
+    updated = follow_up.json()
+    assert updated["redownload_requested"] is False
+    assert updated["redownload_reason"] is None
 
 
 def test_media_schema_includes_gallery_sort_index(client: TestClient) -> None:

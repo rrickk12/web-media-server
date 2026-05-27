@@ -14,9 +14,11 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.db.session import get_session_factory
-from app.models import Job, JobStatus, Library, LibraryPath, MediaPreference
+from app.models import Job, JobStatus, Library, LibraryPath, MediaItem, MediaKind, MediaPreference
 from app.services.library_ops import ConflictResolution, import_folder_to_library, migrate_library_to_root
 from app.services.scanner import ScanPath, clean_missing_items, scan_library
+from app.services.preview_worker import request_media_preview
+from app.services.probe_worker import request_media_probe
 
 
 async def _safe_commit(session) -> None:
@@ -289,6 +291,90 @@ async def run_migration_job(
             job.progress = progress_state["current"]
             job.total = progress_state["total"]
             job.result_json = json.dumps({"summary": asdict(summary)}, default=str)
+            await _safe_commit(job_session)
+        except Exception as exc:
+            job.status = JobStatus.FAILED
+            job.error = str(exc)
+            job.finished_at = datetime.utcnow()
+            await _safe_commit(job_session)
+            raise
+
+
+async def run_redownload_retry_job(
+    *,
+    job_id: int,
+    library_id: int | None = None,
+) -> None:
+    """Retry flagged media by re-queueing probe/preview work and clearing recoverable flags."""
+
+    session_factory = get_session_factory()
+
+    async with session_factory() as job_session:
+        job = await job_session.get(Job, job_id)
+        if job is None:
+            return
+        job.status = JobStatus.RUNNING
+        job.started_at = datetime.utcnow()
+        job.progress = 0
+        job.total = 0
+        await _safe_commit(job_session)
+
+        try:
+            async with session_factory() as session:
+                statement = select(MediaItem).where(MediaItem.redownload_requested.is_(True))
+                if library_id is not None:
+                    statement = statement.where(MediaItem.library_id == library_id)
+                statement = statement.order_by(MediaItem.redownload_requested_at.asc(), MediaItem.id.asc())
+                result = await session.exec(statement)
+                items = result.scalars().all()
+
+                total = len(items)
+                progress_state = {"current": 0, "total": total}
+                report = _build_report(job_session, job, progress_state)
+
+                queued_probe = 0
+                queued_preview = 0
+                cleared = 0
+                still_missing = 0
+
+                for index, media in enumerate(items, start=1):
+                    if Path(media.path).exists():
+                        await request_media_probe(media.id, priority=0, force=True)
+                        queued_probe += 1
+                        if media.kind == MediaKind.VIDEO:
+                            queued_preview += await request_media_preview(media.id, priority=0, bypass_throttle=True)
+                        media.redownload_requested = False
+                        media.redownload_reason = None
+                        media.redownload_requested_at = None
+                        session.add(media)
+                        cleared += 1
+                    else:
+                        media.is_missing = True
+                        if not media.redownload_reason:
+                            media.redownload_reason = "file still missing"
+                        session.add(media)
+                        still_missing += 1
+
+                    await session.commit()
+                    await report(index, total)
+
+            job.status = JobStatus.COMPLETED
+            job.finished_at = datetime.utcnow()
+            job.progress = progress_state["current"]
+            job.total = progress_state["total"]
+            job.result_json = json.dumps(
+                {
+                    "summary": {
+                        "library_id": library_id,
+                        "queued_probe": queued_probe,
+                        "queued_preview": queued_preview,
+                        "cleared_redownload": cleared,
+                        "still_missing": still_missing,
+                        "total_flagged": total,
+                    }
+                },
+                default=str,
+            )
             await _safe_commit(job_session)
         except Exception as exc:
             job.status = JobStatus.FAILED
