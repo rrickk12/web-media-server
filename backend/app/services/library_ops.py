@@ -19,6 +19,7 @@ from app.services.scanner import (
     collect_media_paths,
     ingest_discovered_files,
 )
+from app.services.storage import media_physical_path
 
 TransferConflict = Literal["rename", "overwrite", "skip"]
 TransferMode = Literal["move", "copy"]
@@ -305,7 +306,7 @@ async def preview_migrate_conflicts(
     conflicts: list[ConflictEntry] = []
 
     for item in items:
-        source_path = Path(item.path)
+        source_path = media_physical_path(item)
         relative_dir = item.relative_dir or "."
         if relative_dir in ("", "."):
             relative_path = Path(item.filename)
@@ -580,7 +581,7 @@ async def migrate_library_to_root(
     resolution_map = _build_resolution_map(conflict_resolutions)
 
     for index, item in enumerate(items, start=1):
-        source_path = Path(item.path)
+        source_path = media_physical_path(item)
         if not source_path.exists():
             if not item.is_missing:
                 item.is_missing = True
@@ -626,6 +627,7 @@ async def migrate_library_to_root(
                         except OSError:
                             pass
                         item.path = str(target_path)
+                        item.physical_path = str(target_path)
                         item.filename = target_path.name
                         item.relative_dir = _relative_dir_for_root(target_path, dest_root)
                         item.is_missing = False
@@ -663,6 +665,7 @@ async def migrate_library_to_root(
             except OSError:
                 pass
             item.path = str(resolved_dest)
+            item.physical_path = str(resolved_dest)
             item.filename = resolved_dest.name
             item.relative_dir = _relative_dir_for_root(resolved_dest, dest_root)
             item.is_missing = False

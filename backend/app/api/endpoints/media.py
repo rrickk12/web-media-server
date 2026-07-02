@@ -37,6 +37,7 @@ from app.services.media_preview import is_preview_current
 from app.services.preview_worker import request_media_preview, request_media_previews, resolve_preview_path
 from app.services.probe_worker import request_media_probe
 from app.services.jobs import run_redownload_retry_job
+from app.services.storage import media_physical_path
 
 router = APIRouter(prefix="/media", tags=["media"])
 logger = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ class MediaRead(SQLModel):
     id: int
     library_id: int
     path: str
+    physical_path: str | None = None
     filename: str
     extension: str
     kind: MediaKind
@@ -561,7 +563,7 @@ async def get_media_preview(
     if media.kind != MediaKind.VIDEO:
         raise HTTPException(status_code=404, detail="Preview not available")
 
-    source_path = Path(media.path)
+    source_path = media_physical_path(media)
     if not source_path.exists():
         if not media.is_missing:
             media.is_missing = True
@@ -782,7 +784,7 @@ async def get_media_file(
         if media is None:
             raise HTTPException(status_code=404, detail="Media not found")
 
-        source_path = Path(media.path)
+        source_path = media_physical_path(media)
         logger.debug("get_media_file request", extra={
             "media_id": media_id,
             "path": str(source_path),

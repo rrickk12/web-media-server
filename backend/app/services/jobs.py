@@ -19,6 +19,7 @@ from app.services.library_ops import ConflictResolution, import_folder_to_librar
 from app.services.scanner import ScanPath, clean_missing_items, scan_library
 from app.services.preview_worker import request_media_preview
 from app.services.probe_worker import request_media_probe
+from app.services.storage import media_physical_path
 
 
 async def _safe_commit(session) -> None:
@@ -338,7 +339,7 @@ async def run_redownload_retry_job(
                 still_missing = 0
 
                 for index, media in enumerate(items, start=1):
-                    if Path(media.path).exists():
+                    if media_physical_path(media).exists():
                         await request_media_probe(media.id, priority=0, force=True)
                         queued_probe += 1
                         if media.kind == MediaKind.VIDEO:

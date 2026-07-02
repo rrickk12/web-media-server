@@ -6,7 +6,6 @@ import asyncio
 import logging
 import time
 from datetime import datetime
-from pathlib import Path
 
 from sqlalchemy import update
 from sqlalchemy import func
@@ -16,6 +15,7 @@ from app.core.config import get_settings
 from app.db.session import get_session_factory
 from app.media.probe import probe_media
 from app.models import MediaItem, MediaProbeStatus
+from app.services.storage import media_physical_path
 
 logger = logging.getLogger(__name__)
 SLOW_PROBE_WARNING_SECONDS = 10.0
@@ -24,7 +24,7 @@ SLOW_PROBE_WARNING_SECONDS = 10.0
 async def _apply_probe_metadata(session, media: MediaItem) -> None:
     settings = get_settings()
     metadata = await probe_media(
-        Path(media.path),
+        media_physical_path(media),
         media.kind,
         timeout_seconds=settings.scan_probe_timeout_seconds,
         probesize_bytes=(
@@ -68,7 +68,7 @@ async def process_media_probe(media_id: int, *, assume_claimed: bool = False) ->
         media = await session.get(MediaItem, media_id)
         if media is None:
             return
-        media_path = media.path
+        media_path = str(media_physical_path(media))
         media_kind = media.kind
 
         if not assume_claimed:
@@ -81,7 +81,7 @@ async def process_media_probe(media_id: int, *, assume_claimed: bool = False) ->
             session.add(media)
             await session.commit()
 
-        path = Path(media.path)
+        path = media_physical_path(media)
         if not path.exists():
             media.is_missing = True
             media.probe_status = MediaProbeStatus.FAILED

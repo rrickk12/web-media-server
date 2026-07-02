@@ -20,6 +20,7 @@ from app.services.media_preview import (
     is_preview_current,
     PreviewGenerationError,
 )
+from app.services.storage import media_logical_path, media_physical_path
 
 logger = logging.getLogger(__name__)
 PREVIEW_PRIORITY_REQUESTED = 0
@@ -144,7 +145,7 @@ async def resolve_preview_path(session, media: MediaItem) -> Path | None:
     paths_result = await session.exec(select(LibraryPath.path).where(LibraryPath.library_id == media.library_id))
     library_paths = [row for row in paths_result.all() if row]
     return build_preview_path(
-        file_path=Path(media.path),
+        file_path=media_logical_path(media),
         filename=media.filename,
         relative_dir=media.relative_dir,
         root_path=library.root_path,
@@ -160,7 +161,7 @@ async def generate_media_preview(media_id: int) -> None:
         if media is None or media.kind != MediaKind.VIDEO:
             return
 
-        source_path = Path(media.path)
+        source_path = media_physical_path(media)
         if not source_path.exists():
             media.is_missing = True
             media.preview_status = MediaPreviewStatus.FAILED

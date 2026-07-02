@@ -25,6 +25,7 @@ from app.services.jobs import (
 from app.services.library_ops import ConflictResolution as OpsConflictResolution
 from app.services.library_ops import preview_import_conflicts, preview_migrate_conflicts
 from app.services.scanner import ScanPath
+from app.services.storage import media_logical_path, media_physical_path
 
 router = APIRouter(prefix="/libraries", tags=["libraries"])
 
@@ -411,7 +412,8 @@ async def trash_disliked_media(
     for item in disliked_items:
         if item.id is None:
             continue
-        item_path = Path(item.path)
+        item_path = media_physical_path(item)
+        logical_item_path = media_logical_path(item)
         if not item_path.exists():
             skipped_missing += 1
             missing_ids.append(item.id)
@@ -423,12 +425,12 @@ async def trash_disliked_media(
                 )
             )
             continue
-        root = _determine_root(item_path, item.relative_dir)
+        root = _determine_root(logical_item_path, item.relative_dir)
         if root is None:
             skipped_outside += 1
             continue
         try:
-            relative_path = item_path.relative_to(root)
+            relative_path = logical_item_path.relative_to(root)
         except ValueError:
             skipped_outside += 1
             continue

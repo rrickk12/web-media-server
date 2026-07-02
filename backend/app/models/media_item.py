@@ -64,6 +64,7 @@ class MediaItem(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     library_id: int = Field(foreign_key="libraries.id", nullable=False, index=True)
     path: str = Field(index=True, max_length=2048)
+    physical_path: Optional[str] = Field(default=None, max_length=2048, index=True)
     filename: str = Field(max_length=512)
     extension: str = Field(min_length=1, max_length=16)
     kind: MediaKind = Field(index=True)
@@ -79,6 +80,7 @@ class MediaItem(SQLModel, table=True):
     sha1: Optional[str] = Field(default=None, max_length=40, index=True)
     phash: Optional[str] = Field(default=None, max_length=64, index=True)
     relative_dir: Optional[str] = Field(default=None, max_length=1024, index=True)
+    storage_segment: Optional[str] = Field(default=None, max_length=1024, index=True)
     shuffle_key: int = Field(
         default=0,
         sa_column=sa.Column(

@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable, Iterable, Sequence, TypeVar
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.config import get_settings
@@ -26,6 +26,11 @@ from app.models import (
     MediaProbeStatus,
     MediaTag,
     Tag,
+)
+from app.services.storage import (
+    is_segment_storage_path,
+    move_file_to_segment,
+    normalise_relative_dir,
 )
 
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff"}
@@ -51,6 +56,8 @@ class DiscoveredFile:
     size_bytes: int
     modified_at: datetime
     source_root: Path
+    logical_path: Path | None = None
+    storage_segment: str | None = None
 
 
 @dataclass(slots=True)
@@ -134,6 +141,10 @@ def _is_preview_cache_path(candidate: Path, root: Path) -> bool:
     return len(relative_parts) > 0 and relative_parts[0].lower() == preview_folder
 
 
+def _is_internal_storage_path(candidate: Path, root: Path) -> bool:
+    return _is_preview_cache_path(candidate, root) or is_segment_storage_path(candidate, root)
+
+
 def _collect_paths(
     scan_paths: Sequence[ScanPath],
     include: Sequence[str],
@@ -184,7 +195,7 @@ def _collect_paths(
             nonlocal scanned_files, matched_files
             scanned_files += 1
             _update_progress(current_path=candidate)
-            if _is_preview_cache_path(candidate, root):
+            if _is_internal_storage_path(candidate, root):
                 return
             ext = candidate.suffix
             kind = _classify_extension(ext)
@@ -232,7 +243,7 @@ def _collect_paths(
                 with os.scandir(current) as entries:
                     for entry in entries:
                         candidate = Path(entry.path)
-                        if _is_preview_cache_path(candidate, root):
+                        if _is_internal_storage_path(candidate, root):
                             _maybe_log_heartbeat(candidate)
                             continue
 
@@ -335,6 +346,161 @@ async def _fetch_existing_by_paths(
     return existing
 
 
+async def _fetch_existing_by_physical_paths(
+    session: AsyncSession,
+    *,
+    library_id: int,
+    paths: Sequence[str],
+) -> dict[str, MediaItem]:
+    if not paths:
+        return {}
+    unique_paths = list(dict.fromkeys(paths))
+    existing: dict[str, MediaItem] = {}
+    for chunk in _chunked(unique_paths, 750):
+        stmt = select(MediaItem).where(
+            MediaItem.library_id == library_id,
+            MediaItem.physical_path.in_(chunk),
+        )
+        result = await session.exec(stmt)
+        for item in result.scalars().all():
+            if item.physical_path:
+                existing[item.physical_path] = item
+    return existing
+
+
+def _logical_path(file: DiscoveredFile) -> Path:
+    return file.logical_path or file.absolute_path
+
+
+async def _count_existing_by_relative_dir(
+    session: AsyncSession,
+    *,
+    library_id: int,
+) -> dict[str, int]:
+    result = await session.exec(
+        select(MediaItem.relative_dir, func.count())
+        .where(MediaItem.library_id == library_id)
+        .group_by(MediaItem.relative_dir)
+    )
+    return {
+        normalise_relative_dir(relative_dir): int(count)
+        for relative_dir, count in result.all()
+    }
+
+
+async def _load_segmented_relative_dirs(
+    session: AsyncSession,
+    *,
+    library_id: int,
+) -> set[str]:
+    result = await session.exec(
+        select(MediaItem.relative_dir)
+        .where(MediaItem.library_id == library_id, MediaItem.storage_segment.is_not(None))
+        .distinct()
+    )
+    return {normalise_relative_dir(relative_dir) for relative_dir in result.scalars().all()}
+
+
+async def _count_segmented_existing_by_relative_dir(
+    session: AsyncSession,
+    *,
+    library_id: int,
+) -> dict[str, int]:
+    result = await session.exec(
+        select(MediaItem.relative_dir, func.count())
+        .where(MediaItem.library_id == library_id, MediaItem.storage_segment.is_not(None))
+        .group_by(MediaItem.relative_dir)
+    )
+    return {
+        normalise_relative_dir(relative_dir): int(count)
+        for relative_dir, count in result.all()
+    }
+
+
+async def _apply_scan_segmentation(
+    session: AsyncSession,
+    *,
+    library: Library,
+    discovered_files: Sequence[DiscoveredFile],
+) -> list[DiscoveredFile]:
+    settings = get_settings()
+    if (
+        not settings.storage_segmentation_enabled
+        or settings.storage_segment_threshold <= 0
+        or settings.storage_segment_size <= 0
+        or library.id is None
+    ):
+        return list(discovered_files)
+
+    grouped: dict[tuple[str, str], list[DiscoveredFile]] = {}
+    for file in discovered_files:
+        relative_dir = normalise_relative_dir(_derive_relative_dir(_logical_path(file), file.source_root))
+        grouped.setdefault((str(file.source_root), relative_dir), []).append(file)
+
+    existing_counts = await _count_existing_by_relative_dir(session, library_id=library.id)
+    segmented_counts = await _count_segmented_existing_by_relative_dir(session, library_id=library.id)
+    segmented_dirs = await _load_segmented_relative_dirs(session, library_id=library.id)
+
+    output: list[DiscoveredFile] = []
+    for (root_str, relative_dir), files in grouped.items():
+        existing_count = existing_counts.get(relative_dir, 0)
+        should_segment = (
+            relative_dir in segmented_dirs
+            or existing_count + len(files) > settings.storage_segment_threshold
+        )
+        if not should_segment:
+            output.extend(files)
+            continue
+
+        source_root = Path(root_str)
+        existing_segmented_count = segmented_counts.get(relative_dir, 0)
+        for offset, file in enumerate(files):
+            logical_path = _logical_path(file)
+            absolute_path = file.absolute_path
+            storage_segment = file.storage_segment
+
+            if not is_segment_storage_path(absolute_path, source_root):
+                bucket_index = (existing_segmented_count + offset) // settings.storage_segment_size
+                try:
+                    absolute_path, storage_segment = await asyncio.to_thread(
+                        move_file_to_segment,
+                        absolute_path,
+                        source_root,
+                        relative_dir,
+                        bucket_index,
+                    )
+                    logger.info(
+                        "segmented media file: logical=%s physical=%s segment=%s",
+                        logical_path,
+                        absolute_path,
+                        storage_segment,
+                    )
+                except OSError:
+                    logger.warning("failed to segment media file: %s", absolute_path)
+
+            try:
+                stat = absolute_path.stat()
+                size_bytes = stat.st_size
+                modified_at = datetime.fromtimestamp(stat.st_mtime)
+            except OSError:
+                size_bytes = file.size_bytes
+                modified_at = file.modified_at
+
+            output.append(
+                DiscoveredFile(
+                    absolute_path=absolute_path,
+                    extension=file.extension,
+                    kind=file.kind,
+                    size_bytes=size_bytes,
+                    modified_at=modified_at,
+                    source_root=file.source_root,
+                    logical_path=logical_path,
+                    storage_segment=storage_segment,
+                )
+            )
+    return output
+
+
 async def _ensure_tags(
     session: AsyncSession,
     tag_names: Sequence[str],
@@ -409,6 +575,11 @@ async def ingest_discovered_files(
     existing_by_path = await _fetch_existing_by_paths(
         session,
         library_id=library.id,
+        paths=[str(_logical_path(file)) for file in discovered_files],
+    )
+    existing_by_physical_path = await _fetch_existing_by_physical_paths(
+        session,
+        library_id=library.id,
         paths=[str(file.absolute_path) for file in discovered_files],
     )
 
@@ -441,8 +612,14 @@ async def ingest_discovered_files(
             started_at = time.monotonic()
             progress_can_flush = pending == 0
             try:
-                existing = existing_by_path.get(str(file.absolute_path))
-                relative_dir = _derive_relative_dir(file.absolute_path, file.source_root)
+                logical_path = _logical_path(file)
+                existing = existing_by_path.get(str(logical_path)) or existing_by_physical_path.get(str(file.absolute_path))
+                relative_dir = normalise_relative_dir(_derive_relative_dir(logical_path, file.source_root))
+                physical_changed = (
+                    existing is not None
+                    and (existing.physical_path or existing.path) != str(file.absolute_path)
+                )
+                storage_segment_changed = existing is not None and existing.storage_segment != file.storage_segment
 
                 size_changed = existing is not None and existing.size_bytes != file.size_bytes
                 modified_changed = existing is not None and existing.modified_at != file.modified_at
@@ -484,13 +661,13 @@ async def ingest_discovered_files(
                 shuffle_seed = ""
                 if needs_shuffle_seed:
                     shuffle_seed = _cheap_shuffle_seed(
-                        file.absolute_path,
+                        logical_path,
                         file.size_bytes,
                         file.modified_at,
                     )
 
                 if existing is None:
-                    shuffle_key = compute_shuffle_key(shuffle_seed or str(file.absolute_path))
+                    shuffle_key = compute_shuffle_key(shuffle_seed or str(logical_path))
                     probe_status = (
                         MediaProbeStatus.PENDING
                         if needs_probe and (settings.scan_disable_probe or defer_probe)
@@ -505,8 +682,9 @@ async def ingest_discovered_files(
                         preview_requested_at = datetime.utcnow()
                     media = MediaItem(
                         library_id=library.id,
-                        path=str(file.absolute_path),
-                        filename=file.absolute_path.name,
+                        path=str(logical_path),
+                        physical_path=str(file.absolute_path),
+                        filename=logical_path.name,
                         extension=file.extension,
                         kind=file.kind,
                         preference=preference,
@@ -514,6 +692,7 @@ async def ingest_discovered_files(
                         modified_at=file.modified_at,
                         sha1=None,
                         relative_dir=relative_dir,
+                        storage_segment=file.storage_segment,
                         shuffle_key=shuffle_key,
                         is_missing=False,
                         probe_status=probe_status,
@@ -543,6 +722,12 @@ async def ingest_discovered_files(
                     if relative_changed:
                         existing.relative_dir = relative_dir
                         needs_update = True
+                    if physical_changed:
+                        existing.physical_path = str(file.absolute_path)
+                        needs_update = True
+                    if storage_segment_changed:
+                        existing.storage_segment = file.storage_segment
+                        needs_update = True
                     if preference_changed:
                         existing.preference = preference
                         needs_update = True
@@ -555,8 +740,9 @@ async def ingest_discovered_files(
 
                     if needs_shuffle_seed:
                         existing.shuffle_key = compute_shuffle_key(
-                            shuffle_seed or str(file.absolute_path)
+                            shuffle_seed or str(logical_path)
                         )
+                        needs_update = True
 
                     if needs_probe and (settings.scan_disable_probe or defer_probe):
                         if existing.probe_status != MediaProbeStatus.IN_PROGRESS:
@@ -718,6 +904,12 @@ async def scan_library(
         if collection_report_task is not None:
             await collection_report_task
 
+    discovered_files = await _apply_scan_segmentation(
+        session,
+        library=library,
+        discovered_files=discovered_files,
+    )
+
     summary = await ingest_discovered_files(
         session,
         library=library,
@@ -767,7 +959,7 @@ async def _mark_missing_items(
     discovered_files: Sequence[DiscoveredFile],
 ) -> None:
     discovered_set = {
-        _normalise_path_for_compare(str(file.absolute_path))
+        _normalise_path_for_compare(str(_logical_path(file)))
         for file in discovered_files
     }
 
@@ -782,7 +974,7 @@ async def _mark_missing_items(
         except OSError:
             roots.append(candidate)
 
-    stmt = select(MediaItem.id, MediaItem.path, MediaItem.is_missing).where(
+    stmt = select(MediaItem.id, MediaItem.path, MediaItem.physical_path, MediaItem.is_missing).where(
         MediaItem.library_id == library.id
     )
     result = await session.exec(stmt)
@@ -792,11 +984,16 @@ async def _mark_missing_items(
 
     missing_ids: list[int] = []
     present_ids: list[int] = []
-    for media_id, media_path, is_missing in rows:
+    for media_id, media_path, physical_path, is_missing in rows:
         if not _is_under_roots(str(media_path), roots):
             continue
         normalised = _normalise_path_for_compare(str(media_path))
-        if normalised in discovered_set:
+        physical_exists = False
+        try:
+            physical_exists = Path(physical_path or media_path).exists()
+        except OSError:
+            physical_exists = False
+        if normalised in discovered_set or physical_exists:
             if is_missing:
                 present_ids.append(media_id)
         else:
@@ -830,7 +1027,7 @@ async def clean_missing_items(
     check_all: bool = False,
     batch_size: int = 500,
 ) -> CleanMissingSummary:
-    stmt = select(MediaItem.id, MediaItem.path, MediaItem.is_missing).where(
+    stmt = select(MediaItem.id, MediaItem.path, MediaItem.physical_path, MediaItem.is_missing).where(
         MediaItem.library_id == library.id
     )
     if not check_all:
@@ -843,9 +1040,9 @@ async def clean_missing_items(
     restored_ids: list[int] = []
     failed = 0
 
-    for media_id, media_path, is_missing in rows:
+    for media_id, media_path, physical_path, is_missing in rows:
         try:
-            if Path(media_path).exists():
+            if Path(physical_path or media_path).exists():
                 if is_missing:
                     restored_ids.append(media_id)
             else:

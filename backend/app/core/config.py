@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     preview_generation_timeout_seconds: int = 45
     preview_request_wait_seconds: float = 1.5
     preview_background_queue_limit: int = 12
+    storage_segmentation_enabled: bool = True
+    storage_segment_threshold: int = 10000
+    storage_segment_size: int = 10000
+    storage_segment_folder_name: str = ".wms_segments"
 
     model_config = SettingsConfigDict(
         env_file=".env",

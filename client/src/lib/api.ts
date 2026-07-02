@@ -226,6 +226,7 @@ export interface MediaItem {
   id: number;
   library_id: number;
   path: string;
+  physical_path: string | null;
   filename: string;
   extension: string;
   kind: MediaKind;
